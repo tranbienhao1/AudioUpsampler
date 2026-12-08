@@ -59,6 +59,7 @@ CLEAN_PRESETS: dict[str, str] = {
     "stem_pro": "",
     "stem_demucs": "",
     "restore_pro": "",
+    "dereverb": "",
     "ai": "",
     "deep": "",
     "ai_sr": "",
@@ -90,6 +91,7 @@ CLEAN_LABEL_TO_KEY: dict[str, str] = {
     "Tách AI Vocal + Beat (Xử lý riêng từng lớp)": "stem_pro",
     "Tách AI 4 lớp Demucs v4 (Vocal/Drums/Bass/Other)": "stem_demucs",
     "Phục chế toàn diện (DeepFilterNet3 48k + Bass Mono)": "restore_pro",
+    "Khử vang phòng AI (De-Reverb HQ)": "dereverb",
     "Khử nhiễu AI (RNNoise)": "ai",
     "Khử nhiễu cực mạnh (AI + FFT 3 tầng)": "deep",
     "Tái tạo AI Super-Res (FlashSR)": "ai_sr",
@@ -107,7 +109,8 @@ CLEAN_DESCRIPTIONS: dict[str, str] = {
     "auto": "Thông minh & Sạch: sửa pha, ù 50/60 Hz, lệch L/R, EQ thích ứng 3 dải theo từng bài + chống clip.",
     "stem_pro": "Dùng AI Kim_Vocal_2 tách riêng Vocal (lọc FFT mạnh + Gate + De-Esser) & Beat (cắt đục 220Hz + FFT) rồi trộn lại.",
     "stem_demucs": "Dùng AI Demucs v4 tách riêng 4 lớp (Vocal / Drums / Bass Mono / Nhạc cụ) để xử lý độc lập rồi trộn lại.",
-    "restore_pro": "Chuỗi toàn diện: DeepFilterNet3 AI 48kHz full-band (hoặc GTCRN+FlashSR) + Cắt lặng + Khử vang + Bass Mono.",
+    "restore_pro": "Chuỗi toàn diện: De-Reverb AI + DeepFilterNet3 AI 48kHz + Cắt lặng + Bass Mono.",
+    "dereverb": "Dùng AI Reverb_HQ_By_FoxJoy xóa tiếng vang/dội phòng, giữ nguyên chất giọng và nhạc cụ khô sạch.",
     "ai": "Khử nhiễu 2 tầng: FFT (-26 dB) + mạng nơ-ron RNNoise (mix 0.95) + limiter.",
     "deep": "Khử nhiễu 3 tầng cực mạnh (FFT nr=28 + AI RNNoise 1.0 + FFT nr=14) giảm tới ~40 dB nhiễu.",
     "ai_sr": "Làm sạch nhiễu nền rồi dùng FlashSR (ONNX) tái tạo dải tần cao bị cắt do nén.",
@@ -631,6 +634,8 @@ def upsample_to_flac(
     proc_registry: list[subprocess.Popen[str]] | None = None,
     proc_lock: threading.Lock | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    skip_existing: bool = False,
+    export_stems: bool = False,
 ) -> Path | None:
     """Upsample, restore with AI/adaptive DSP, and/or normalize audio. Returns None if skipped."""
     if cancel_event and cancel_event.is_set():
@@ -690,7 +695,9 @@ def upsample_to_flac(
     if dest.resolve() == source:
         raise ValueError("Tệp đầu ra trùng với tệp đầu vào")
     if dest.exists() and not overwrite:
-        raise FileExistsError(f"Đã tồn tại: {dest} (dùng --overwrite để ghi đè)")
+        if skip_existing and dest.stat().st_size > 0:
+            return None
+        raise FileExistsError(f"Đã tồn tại: {dest} (dùng --overwrite để ghi đè hoặc --resume để bỏ qua)")
 
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
     sr_wav_path: Path | None = None
@@ -748,6 +755,7 @@ def upsample_to_flac(
                     channels=2,
                     cancel_event=cancel_event,
                     progress_cb=_on_voc_df3,
+                    atten_lim_db=22.0,
                 )
                 stem_paths = (v_clean, i_out)
                 stem_df3_used = True
@@ -756,6 +764,7 @@ def upsample_to_flac(
                 stem_paths = (v_out, i_out)
                 notes_list.append("StemAI(KimVocal2)")
         elif clean == "stem_demucs":
+            import ai_df3
             import ai_stem
 
             if not ai_stem.is_demucs_available():
@@ -763,10 +772,11 @@ def upsample_to_flac(
                     "Thiếu onnxruntime hoặc models/htdemucs_fp16weights.onnx để chạy tách 4 lớp Demucs v4."
                 )
             temp_ctx = tempfile.TemporaryDirectory(prefix="demucs4_")
+            use_df3_voc = ai_df3.is_available()
 
             def _on_dem_prog(pct: float, sp: str) -> None:
                 if progress_cb:
-                    progress_cb(pct * 0.75, sp)
+                    progress_cb(pct * (0.55 if use_df3_voc else 0.75), sp)
 
             demucs_paths = ai_stem.separate_stems_demucs(
                 source,
@@ -774,28 +784,84 @@ def upsample_to_flac(
                 cancel_event=cancel_event,
                 progress_cb=_on_dem_prog,
             )
-            notes_list.append("Demucs4(V/D/B/O)")
-        elif clean == "restore_pro":
-            import ai_df3
-            import ai_sr
+            if use_df3_voc:
+                def _on_dem_df3(pct: float, sp: str) -> None:
+                    if progress_cb:
+                        progress_cb(55.0 + pct * 0.20, sp)
 
-            temp_ctx = tempfile.TemporaryDirectory(prefix="restore_pro_")
-            sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+                demucs_paths["vocals"] = ai_df3.run_df3(
+                    demucs_paths["vocals"],
+                    Path(temp_ctx.name) / "vocals_df3.wav",
+                    channels=2,
+                    cancel_event=cancel_event,
+                    progress_cb=_on_dem_df3,
+                    atten_lim_db=22.0,
+                )
+                stem_df3_used = True
+                notes_list.append("Demucs4(V+DFNet3/D/B/O)")
+            else:
+                notes_list.append("Demucs4(V/D/B/O)")
+        elif clean == "dereverb":
+            import ai_stem
 
-            def _on_ai_prog(pct: float, sp: str) -> None:
+            if not ai_stem.is_dereverb_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/Reverb_HQ_By_FoxJoy.onnx để chạy khử vang AI."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="dereverb_")
+            sr_wav_path = Path(temp_ctx.name) / "dry_44k.wav"
+
+            def _on_drv_prog(pct: float, sp: str) -> None:
                 if progress_cb:
                     progress_cb(pct * 0.75, sp)
 
+            ai_stem.run_dereverb(
+                source,
+                sr_wav_path,
+                cancel_event=cancel_event,
+                progress_cb=_on_drv_prog,
+            )
+            auto_neural_full = True
+            notes_list.append("DeReverbAI(FoxJoy)")
+        elif clean == "restore_pro":
+            import ai_df3
+            import ai_sr
+            import ai_stem
+
+            temp_ctx = tempfile.TemporaryDirectory(prefix="restore_pro_")
+            sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+            use_drv = ai_stem.is_dereverb_available()
+
+            def _on_ai_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    if use_drv:
+                        progress_cb(40.0 + pct * 0.35, sp)
+                    else:
+                        progress_cb(pct * 0.75, sp)
+
             if ai_df3.is_available():
+                df_src = source
+                if use_drv:
+                    drv_wav = Path(temp_ctx.name) / "derev_44k.wav"
+                    ai_stem.run_dereverb(
+                        source,
+                        drv_wav,
+                        cancel_event=cancel_event,
+                        progress_cb=lambda p, sp: progress_cb(p * 0.40, sp) if progress_cb else None,
+                    )
+                    df_src = drv_wav
                 ai_df3.run_df3(
-                    source,
+                    df_src,
                     sr_wav_path,
                     channels=channels,
                     cancel_event=cancel_event,
                     progress_cb=_on_ai_prog,
+                    atten_lim_db=26.0,
                 )
                 auto_neural_full = True
-                notes_list.append("RestorePro(DeepFilterNet3-48k+Dereverb+MonoBass)")
+                notes_list.append(
+                    "RestorePro(DeReverbAI+DFNet3-48k+MonoBass)" if use_drv else "RestorePro(DeepFilterNet3-48k+Dereverb+MonoBass)"
+                )
             else:
                 if not ai_sr.is_available():
                     raise RuntimeError(
@@ -963,7 +1029,7 @@ def upsample_to_flac(
             filters.append(CLEAN_PRESETS["master"])
             use_mono_bass = channels == 2
             notes_list.append("Studio(3Band+MonoBass)" if use_mono_bass else "Studio(3Band)")
-        elif clean not in {"off", "ai_sr", "restore_pro", "stem_pro", "stem_demucs"}:
+        elif clean not in {"off", "ai_sr", "restore_pro", "stem_pro", "stem_demucs", "dereverb"}:
             filters.append(CLEAN_PRESETS[clean])
 
         if cancel_event and cancel_event.is_set():
@@ -1077,20 +1143,35 @@ def upsample_to_flac(
                 "-i", str(demucs_paths["bass"]),
                 "-i", str(demucs_paths["other"]),
             ]
-            voc_chain = (
-                "highpass=f=85:poles=2,"
-                "afftdn=nr=22:nf=-25:tn=1,"
-                "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
-                "deesser=i=0.4:m=0.4:f=0.5:s=o,"
-                "equalizer=f=3200:t=q:w=1.2:g=1.2"
-            )
-            drm_chain = "highpass=f=30:poles=2,afftdn=nr=10:nf=-38:tn=1"
-            bas_chain = (
-                "highpass=f=28:poles=2,lowpass=f=300:poles=2,"
-                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
-                "equalizer=f=220:t=q:w=1.2:g=-1.5"
-            )
-            oth_chain = "highpass=f=80:poles=2,equalizer=f=240:t=q:w=1.2:g=-1.2,afftdn=nr=16:nf=-32:tn=1"
+            if stem_df3_used:
+                voc_chain = (
+                    "highpass=f=85:poles=2,"
+                    "afftdn=nr=10:nf=-38:tn=1,"
+                    "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                    "equalizer=f=3200:t=q:w=1.2:g=1.2"
+                )
+                drm_chain = "aresample=48000,highpass=f=30:poles=2,afftdn=nr=10:nf=-38:tn=1"
+                bas_chain = (
+                    "aresample=48000,highpass=f=28:poles=2,lowpass=f=300:poles=2,"
+                    "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
+                    "equalizer=f=220:t=q:w=1.2:g=-1.5"
+                )
+                oth_chain = "aresample=48000,highpass=f=80:poles=2,equalizer=f=240:t=q:w=1.2:g=-1.2,afftdn=nr=16:nf=-32:tn=1"
+            else:
+                voc_chain = (
+                    "highpass=f=85:poles=2,"
+                    "afftdn=nr=22:nf=-25:tn=1,"
+                    "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
+                    "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                    "equalizer=f=3200:t=q:w=1.2:g=1.2"
+                )
+                drm_chain = "highpass=f=30:poles=2,afftdn=nr=10:nf=-38:tn=1"
+                bas_chain = (
+                    "highpass=f=28:poles=2,lowpass=f=300:poles=2,"
+                    "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
+                    "equalizer=f=220:t=q:w=1.2:g=-1.5"
+                )
+                oth_chain = "highpass=f=80:poles=2,equalizer=f=240:t=q:w=1.2:g=-1.2,afftdn=nr=16:nf=-32:tn=1"
             post_chain = ",".join(filters) if filters else "anull"
             fc_dem = (
                 f"[1:a:0]{voc_chain}[voc_p];"
@@ -1108,8 +1189,8 @@ def upsample_to_flac(
             else:
                 fc_base = (
                     "[0:a:0]aresample=48000,highpass=f=20:poles=2,"
-                    "afftdn=nr=22:nf=-25:tn=1,lowpass=f=13000:poles=2[lo];"
-                    "[1:a:0]highpass=f=13000:poles=2,afftdn=nr=12:nf=-34:tn=1[hi];"
+                    "afftdn=nr=22:nf=-25:tn=1,lowpass=f=13000:poles=2,lowpass=f=13000:poles=2[lo];"
+                    "[1:a:0]highpass=f=13000:poles=2,highpass=f=13000:poles=2,afftdn=nr=12:nf=-34:tn=1[hi];"
                     "[lo][hi]amix=inputs=2:normalize=0:duration=first[sr_out]"
                 )
             if use_mono_bass:
@@ -1185,37 +1266,6 @@ def upsample_to_flac(
             cmd += ["-vn"]
         if do_resample:
             cmd += ["-ar", str(target_rate)]
-        elif demucs_paths is not None:
-            cmd += [
-                "-i", str(demucs_paths["vocals"]),
-                "-i", str(demucs_paths["drums"]),
-                "-i", str(demucs_paths["bass"]),
-                "-i", str(demucs_paths["other"]),
-            ]
-            voc_chain = (
-                "highpass=f=85:poles=2,"
-                "afftdn=nr=22:nf=-25:tn=1,"
-                "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
-                "deesser=i=0.4:m=0.4:f=0.5:s=o,"
-                "equalizer=f=3200:t=q:w=1.2:g=1.2"
-            )
-            drm_chain = "highpass=f=30:poles=2,afftdn=nr=10:nf=-38:tn=1"
-            bas_chain = (
-                "highpass=f=28:poles=2,lowpass=f=300:poles=2,"
-                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
-                "equalizer=f=220:t=q:w=1.2:g=-1.5"
-            )
-            oth_chain = "highpass=f=80:poles=2,equalizer=f=240:t=q:w=1.2:g=-1.2,afftdn=nr=16:nf=-32:tn=1"
-            post_chain = ",".join(filters) if filters else "anull"
-            fc_dem = (
-                f"[1:a:0]{voc_chain}[voc_p];"
-                f"[2:a:0]{drm_chain}[drm_p];"
-                f"[3:a:0]{bas_chain}[bas_p];"
-                f"[4:a:0]{oth_chain}[oth_p];"
-                "[voc_p][drm_p][bas_p][oth_p]amix=inputs=4:normalize=0:duration=first[stem_mix];"
-                f"[stem_mix]{post_chain}[outa]"
-            )
-            cmd += ["-filter_complex", fc_dem, "-map", "[outa]"]
         elif sr_wav_path is not None:
             cmd += ["-ar", "48000"]
 
@@ -1269,7 +1319,7 @@ def upsample_to_flac(
                         try:
                             us = int(line.split("=", 1)[1])
                             pct = min(99.9, max(0.0, (us / (duration_sec * 1_000_000.0)) * 100.0))
-                            if sr_wav_path is not None or stem_paths is not None:
+                            if sr_wav_path is not None or stem_paths is not None or demucs_paths is not None:
                                 pct = 75.0 + pct * 0.25
                             progress_cb(pct, current_speed)
                         except ValueError:
@@ -1293,15 +1343,31 @@ def upsample_to_flac(
             dest.unlink(missing_ok=True)
             message = "".join(stderr_chunks).strip()
             raise RuntimeError(message or "FFmpeg xử lý thất bại")
+
+        if export_stems:
+            stem_export_map: dict[str, Path] | None = None
+            if stem_paths is not None:
+                stem_export_map = {"vocals": stem_paths[0], "instrumental": stem_paths[1]}
+            elif demucs_paths is not None:
+                stem_export_map = demucs_paths
+            if stem_export_map:
+                _export_stem_files(
+                    stem_export_map,
+                    folder / f"{source.stem}_stems",
+                    ffmpeg,
+                    output_format,
+                    target_rate,
+                    overwrite=overwrite,
+                )
         return dest
     finally:
         if temp_ctx is not None:
             temp_ctx.cleanup()
 
 
-def collect_audio_files(paths: Iterable[Path]) -> list[Path]:
-    """Expand files and folders recursively into a deduplicated list of audio files."""
-    files: list[Path] = []
+def collect_audio_entries(paths: Iterable[Path]) -> list[tuple[Path, Path | None]]:
+    """Expand files and folders recursively into (file_path, root_dir_or_None) tuples."""
+    entries: list[tuple[Path, Path | None]] = []
     seen: set[Path] = set()
     for raw in paths:
         target = raw.expanduser().resolve()
@@ -1312,13 +1378,107 @@ def collect_audio_files(paths: Iterable[Path]) -> list[Path]:
                 raise ValueError(f"Định dạng không hỗ trợ: {target.name}")
             if target not in seen:
                 seen.add(target)
-                files.append(target)
+                entries.append((target, None))
         elif target.is_dir():
             for p in sorted(target.rglob("*"), key=lambda x: str(x).lower()):
                 if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS and p not in seen:
                     seen.add(p)
-                    files.append(p)
-    return files
+                    entries.append((p, target))
+    return entries
+
+
+def collect_audio_files(paths: Iterable[Path]) -> list[Path]:
+    """Expand files and folders recursively into a deduplicated list of audio files."""
+    return [p for p, _ in collect_audio_entries(paths)]
+
+
+def _resolve_batch_output_dir(
+    src: Path,
+    root_dir: Path | None,
+    base_out_dir: Path | None,
+    keep_tree: bool,
+) -> Path | None:
+    """Resolve output directory, preserving folder tree under base_out_dir when requested."""
+    if base_out_dir is not None and keep_tree and root_dir is not None:
+        try:
+            rel = src.parent.relative_to(root_dir)
+            return base_out_dir / root_dir.name / rel
+        except ValueError:
+            return base_out_dir
+    return base_out_dir
+
+
+def _export_stem_files(
+    stems: dict[str, Path],
+    dest_stem_dir: Path,
+    ffmpeg: str,
+    output_format: str,
+    target_rate: int | None,
+    overwrite: bool = False,
+) -> list[Path]:
+    """Encode separated AI stem WAVs into dest_stem_dir using the chosen output_format."""
+    ext = OUTPUT_FORMATS[output_format]["ext"]
+    dest_stem_dir.mkdir(parents=True, exist_ok=True)
+    exported: list[Path] = []
+    for name, wav_path in stems.items():
+        out_path = dest_stem_dir / f"{name}.{ext}"
+        if out_path.exists() and not overwrite:
+            exported.append(out_path)
+            continue
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", str(wav_path)]
+        if target_rate:
+            cmd += ["-ar", str(target_rate)]
+        if output_format == "flac16":
+            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s16"]
+        elif output_format == "flac24":
+            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        elif output_format == "m4a":
+            cmd += ["-c:a", "aac", "-b:a", "256k"]
+        elif output_format == "opus":
+            cmd += ["-c:a", "libopus", "-b:a", "192k", "-vbr", "on", "-compression_level", "10"]
+        cmd.append(str(out_path))
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_SUBPROCESS_FLAGS)
+        if res.returncode:
+            out_path.unlink(missing_ok=True)
+            raise RuntimeError(res.stderr.strip() or f"Xuất stem {name} thất bại")
+        exported.append(out_path)
+    return exported
+
+
+def _batch_max_workers(clean: str) -> int:
+    """Limit concurrent workers to 1 for heavy AI/GPU modes to avoid contention."""
+    if clean in {"stem_pro", "stem_demucs", "restore_pro", "ai_sr", "dereverb"}:
+        return 1
+    return min(4, os.cpu_count() or 1)
+
+
+def _write_batch_report(
+    report_dir: Path,
+    header: str,
+    ok_lines: list[str],
+    skip_lines: list[str],
+    err_lines: list[str],
+) -> Path:
+    """Write a UTF-8 batch summary report to batch_report.txt."""
+    report_dir.mkdir(parents=True, exist_ok=True)
+    report_path = report_dir / "batch_report.txt"
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    sections = [
+        f"=== Audio Upsampler Batch Report ({ts}) ===",
+        header,
+        "",
+        f"[THÀNH CÔNG: {len(ok_lines)}]",
+        *(ok_lines or ["(không có)"]),
+        "",
+        f"[BỎ QUA: {len(skip_lines)}]",
+        *(skip_lines or ["(không có)"]),
+        "",
+        f"[LỖI: {len(err_lines)}]",
+        *(err_lines or ["(không có)"]),
+        "",
+    ]
+    report_path.write_text("\n".join(sections), encoding="utf-8")
+    return report_path
 
 
 def _format_eta(seconds: float) -> str:
@@ -1342,6 +1502,7 @@ class UpsampleApp(tk.Tk):
         self.geometry("730x490")
         self.minsize(650, 420)
 
+        self.entries: list[tuple[Path, Path | None]] = []
         self.files: list[Path] = []
         self.output_var = tk.StringVar()
         self.rate_var = tk.StringVar(value="48000 Hz")
@@ -1349,14 +1510,20 @@ class UpsampleApp(tk.Tk):
         self.clean_var = tk.StringVar(value="Tự động (Thông minh)")
         self.normalize_var = tk.BooleanVar(value=False)
         self.overwrite_var = tk.BooleanVar(value=False)
+        self.keep_tree_var = tk.BooleanVar(value=True)
+        self.resume_var = tk.BooleanVar(value=True)
+        self.export_stems_var = tk.BooleanVar(value=False)
         self.desc_var = tk.StringVar(value=CLEAN_DESCRIPTIONS["auto"])
-        self.status_var = tk.StringVar(value="Chọn tệp hoặc thư mục rồi bấm Bắt đầu.")
+        self.status_var = tk.StringVar(value="Kéo-thả tệp/thư mục vào cửa sổ hoặc bấm Thêm tệp rồi bấm Bắt đầu.")
 
         self._running = False
         self._last_output_dir: Path | None = None
         self._cancel_event = threading.Event()
         self._proc_lock = threading.Lock()
         self._active_procs: list[subprocess.Popen[str]] = []
+        self._dnd_hwnd: int | None = None
+        self._dnd_orig_wndproc: Any = None
+        self._dnd_proc: Any = None
 
         frame = ttk.Frame(self, padding=14)
         frame.pack(fill="both", expand=True)
@@ -1398,6 +1565,16 @@ class UpsampleApp(tk.Tk):
         clean_cb.bind("<<ComboboxSelected>>", self._on_clean_change)
         ttk.Label(opt_row2, textvariable=self.desc_var, foreground="#444444", wraplength=415).pack(side="left", fill="x")
 
+        opt_row_batch = ttk.Frame(frame)
+        opt_row_batch.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(opt_row_batch, text="Giữ cấu trúc thư mục con", variable=self.keep_tree_var).pack(side="left")
+        ttk.Checkbutton(
+            opt_row_batch, text="Bỏ qua file đã xong (Resume)", variable=self.resume_var
+        ).pack(side="left", padx=(14, 0))
+        ttk.Checkbutton(
+            opt_row_batch, text="Lưu riêng các lớp AI (Export Stems)", variable=self.export_stems_var
+        ).pack(side="left", padx=(14, 0))
+
         out_row = ttk.Frame(frame)
         out_row.pack(fill="x", pady=(4, 8))
         ttk.Label(out_row, text="Thư mục xuất:").pack(side="left")
@@ -1416,6 +1593,67 @@ class UpsampleApp(tk.Tk):
 
         ttk.Label(frame, textvariable=self.status_var).pack(anchor="w")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        if os.name == "nt":
+            self.update_idletasks()
+            self._enable_win32_drag_drop()
+
+    def _enable_win32_drag_drop(self) -> None:
+        """Enable native Windows Explorer file/folder drag & drop via WM_DROPFILES."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
+            if not hwnd:
+                return
+
+            shell32.DragAcceptFiles(wintypes.HWND(hwnd), True)
+            GWLP_WNDPROC = -4
+            WM_DROPFILES = 0x0233
+
+            WNDPROC = ctypes.WINFUNCTYPE(
+                ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            )
+            user32.CallWindowProcW.argtypes = [
+                ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM
+            ]
+            user32.CallWindowProcW.restype = ctypes.c_ssize_t
+            user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+            user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+            shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+            shell32.DragQueryFileW.restype = wintypes.UINT
+            shell32.DragFinish.argtypes = [ctypes.c_void_p]
+            shell32.DragFinish.restype = None
+
+            orig_proc = self._dnd_orig_wndproc
+
+            def _wndproc(h: Any, msg: int, wp: int, lp: int) -> int:
+                if msg == WM_DROPFILES:
+                    hdrop = ctypes.c_void_p(wp)
+                    count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    dropped: list[Path] = []
+                    for i in range(count):
+                        nchars = shell32.DragQueryFileW(hdrop, i, None, 0) + 1
+                        buf = ctypes.create_unicode_buffer(nchars)
+                        shell32.DragQueryFileW(hdrop, i, buf, nchars)
+                        if buf.value:
+                            dropped.append(Path(buf.value))
+                    shell32.DragFinish(hdrop)
+                    if dropped:
+                        self.after(0, lambda ps=dropped: self._add_paths(ps))
+                    return 0
+                return user32.CallWindowProcW(self._dnd_orig_wndproc, h, msg, wp, lp)
+
+            self._dnd_proc = WNDPROC(_wndproc)
+            self._dnd_hwnd = int(hwnd)
+            self._dnd_orig_wndproc = user32.SetWindowLongPtrW(
+                wintypes.HWND(hwnd), GWLP_WNDPROC, ctypes.cast(self._dnd_proc, ctypes.c_void_p)
+            )
+        except Exception:
+            self._dnd_hwnd = None
+            self._dnd_proc = None
 
     def _on_clean_change(self, _event: Any = None) -> None:
         key = CLEAN_LABEL_TO_KEY.get(self.clean_var.get(), "off")
@@ -1424,14 +1662,33 @@ class UpsampleApp(tk.Tk):
     def _on_close(self) -> None:
         if self._running:
             self._cancel()
+        if os.name == "nt" and self._dnd_hwnd and self._dnd_orig_wndproc:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                ctypes.windll.user32.SetWindowLongPtrW(
+                    wintypes.HWND(self._dnd_hwnd), -4, self._dnd_orig_wndproc
+                )
+            except Exception:
+                pass
+            self._dnd_orig_wndproc = None
         self.destroy()
 
     def _add_paths(self, paths: Iterable[Path]) -> None:
         try:
-            for p in collect_audio_files(paths):
+            for p, root_dir in collect_audio_entries(paths):
                 if p not in self.files:
                     self.files.append(p)
-                    self.listbox.insert("end", str(p))
+                    self.entries.append((p, root_dir))
+                    if root_dir is not None:
+                        try:
+                            label = f"{root_dir.name}/{p.relative_to(root_dir)}"
+                        except ValueError:
+                            label = str(p)
+                    else:
+                        label = str(p)
+                    self.listbox.insert("end", label)
         except Exception as exc:
             messagebox.showerror("Lỗi", str(exc))
 
@@ -1449,6 +1706,7 @@ class UpsampleApp(tk.Tk):
     def _clear(self) -> None:
         if self._running:
             return
+        self.entries.clear()
         self.files.clear()
         self.listbox.delete(0, "end")
 
@@ -1495,28 +1753,45 @@ class UpsampleApp(tk.Tk):
         self.status_var.set(f"Đang phân tích & chuẩn bị {len(self.files)} tệp...")
         threading.Thread(
             target=self._worker,
-            args=(list(self.files), out_dir, rate, self.overwrite_var.get(), clean, self.normalize_var.get(), fmt),
+            args=(
+                list(self.entries),
+                out_dir,
+                rate,
+                self.overwrite_var.get(),
+                clean,
+                self.normalize_var.get(),
+                fmt,
+                self.keep_tree_var.get(),
+                self.resume_var.get(),
+                self.export_stems_var.get(),
+            ),
             daemon=True,
         ).start()
 
     def _worker(
         self,
-        files: list[Path],
+        entries: list[tuple[Path, Path | None]],
         out_dir: Path | None,
         rate: int | None,
         overwrite: bool,
         clean: str,
         normalize: bool,
         fmt: str,
+        keep_tree: bool,
+        resume: bool,
+        export_stems: bool,
     ) -> None:
-        ok, skip, total_bytes, err = 0, 0, 0, []
-        total = len(files)
+        ok, skip, total_bytes = 0, 0, 0
+        ok_lines: list[str] = []
+        skip_lines: list[str] = []
+        err: list[str] = []
+        total = len(entries)
         batch_start = time.monotonic()
         progress_map: dict[int, float] = {i: 0.0 for i in range(total)}
         prog_lock = threading.Lock()
         last_ui = [0.0]
 
-        def run_one(idx: int, src: Path) -> Path | None:
+        def run_one(idx: int, src: Path, root_dir: Path | None) -> tuple[Path | None, list[str]]:
             def on_prog(pct: float, speed: str) -> None:
                 with prog_lock:
                     progress_map[idx] = pct
@@ -1537,28 +1812,38 @@ class UpsampleApp(tk.Tk):
                         lambda m=f"Đang xử lý [{idx + 1}/{total}] {src.name} — {pct:.0f}%{sp}{eta_str}": self.status_var.set(m),
                     )
 
-            return upsample_to_flac(
-                src, out_dir, rate, overwrite, clean, normalize, None, fmt,
+            target_out = _resolve_batch_output_dir(src, root_dir, out_dir, keep_tree)
+            notes: list[str] = []
+            dest = upsample_to_flac(
+                src, target_out, rate, overwrite, clean, normalize, notes, fmt,
                 cancel_event=self._cancel_event,
                 proc_registry=self._active_procs,
                 proc_lock=self._proc_lock,
                 progress_cb=on_prog,
+                skip_existing=resume,
+                export_stems=export_stems,
             )
+            return dest, notes
 
-        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-            futs = {pool.submit(run_one, i, p): (i, p) for i, p in enumerate(files)}
+        with ThreadPoolExecutor(max_workers=_batch_max_workers(clean)) as pool:
+            futs = {pool.submit(run_one, i, p, root): (i, p) for i, (p, root) in enumerate(entries)}
             for fut in as_completed(futs):
                 idx, src = futs[fut]
                 try:
-                    dest = fut.result()
+                    dest, notes = fut.result()
                     if dest is None:
                         skip += 1
+                        skip_lines.append(f"BỎ QUA: {src}")
                     else:
                         ok += 1
-                        total_bytes += dest.stat().st_size
+                        sz = dest.stat().st_size
+                        total_bytes += sz
                         self._last_output_dir = dest.parent
+                        note_s = f" | {notes[0]}" if notes else ""
+                        ok_lines.append(f"OK: {src.name} -> {dest} ({sz / 1048576:.2f} MB{note_s})")
                 except InterruptedError:
                     skip += 1
+                    skip_lines.append(f"HỦY: {src}")
                 except Exception as exc:
                     err.append(f"{src.name}: {exc}")
                 with prog_lock:
@@ -1570,6 +1855,10 @@ class UpsampleApp(tk.Tk):
         total_sec = time.monotonic() - batch_start
         prefix = "Đã hủy. " if self._cancel_event.is_set() else ""
         summary = f"{prefix}Hoàn tất trong {total_sec:.1f}s: {ok} thành công ({total_mb:.1f} MB), {skip} bỏ qua, {len(err)} lỗi."
+        report_dir = out_dir or self._last_output_dir
+        if total >= 2 and report_dir is not None and report_dir.exists():
+            rpt = _write_batch_report(report_dir, summary, ok_lines, skip_lines, err)
+            summary += f"\nBáo cáo: {rpt}"
         detail = summary if not err else summary + "\n\n" + "\n".join(err[:6])
 
         def finish() -> None:
@@ -1602,6 +1891,15 @@ def main() -> int:
     parser.add_argument("--normalize", action="store_true", help="Chuẩn hóa âm lượng tuyến tính (-14 LUFS)")
     parser.add_argument("-o", "--output-dir", type=Path, help="Thư mục xuất (mặc định cạnh tệp nguồn)")
     parser.add_argument("--overwrite", action="store_true", help="Ghi đè tệp đích nếu đã tồn tại")
+    parser.add_argument(
+        "--keep-tree",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Giữ cấu trúc thư mục con khi xuất hàng loạt (mặc định: bật)",
+    )
+    parser.add_argument("--resume", action="store_true", help="Bỏ qua tệp đầu ra đã tồn tại (Resume)")
+    parser.add_argument("--export-stems", action="store_true", help="Lưu riêng các lớp AI (chỉ dùng với stem_pro/stem_demucs)")
+    parser.add_argument("--report", action="store_true", help="Xuất báo cáo batch_report.txt")
     parser.add_argument("--gui", action="store_true", help="Mở giao diện đồ họa")
     args = parser.parse_args()
 
@@ -1610,40 +1908,62 @@ def main() -> int:
         return 0
 
     try:
-        files = collect_audio_files(args.inputs)
+        entries = collect_audio_entries(args.inputs)
     except (FileNotFoundError, ValueError, OSError) as exc:
         parser.exit(1, f"Lỗi: {exc}\n")
 
-    if not files:
+    if not entries:
         parser.exit(1, "Lỗi: Không tìm thấy tệp âm thanh hợp lệ.\n")
 
     ok, skip, err = 0, 0, 0
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
-        def run_one(p: Path) -> tuple[Path | None, list[str]]:
+    ok_lines: list[str] = []
+    skip_lines: list[str] = []
+    err_lines: list[str] = []
+    with ThreadPoolExecutor(max_workers=_batch_max_workers(args.clean)) as pool:
+        def run_one(p: Path, root_dir: Path | None) -> tuple[Path | None, list[str]]:
             notes: list[str] = []
+            target_out = _resolve_batch_output_dir(p, root_dir, args.output_dir, args.keep_tree)
             dest = upsample_to_flac(
-                p, args.output_dir, args.rate, args.overwrite, args.clean, args.normalize, notes, args.output_format
+                p,
+                target_out,
+                args.rate,
+                args.overwrite,
+                args.clean,
+                args.normalize,
+                notes,
+                args.output_format,
+                skip_existing=args.resume,
+                export_stems=args.export_stems,
             )
             return dest, notes
 
-        futs = {pool.submit(run_one, p): p for p in files}
+        futs = {pool.submit(run_one, p, root): p for p, root in entries}
         for fut in as_completed(futs):
             src = futs[fut]
             try:
                 dest, notes = fut.result()
                 if dest is None:
                     skip += 1
-                    print(f"BỎ QUA [{src.name}]: không cần xử lý")
+                    skip_lines.append(f"BỎ QUA: {src}")
+                    print(f"BỎ QUA [{src.name}]: đã tồn tại hoặc không cần xử lý")
                 else:
                     ok += 1
                     size_mb = dest.stat().st_size / (1024 * 1024)
                     suffix = f" | {notes[0]}" if notes else ""
+                    ok_lines.append(f"OK: {src.name} -> {dest} ({size_mb:.2f} MB{suffix})")
                     print(f"OK [{src.name}] -> {dest} ({size_mb:.2f} MB{suffix})")
             except Exception as exc:
                 err += 1
+                err_lines.append(f"{src}: {exc}")
                 print(f"LỖI [{src}]: {exc}", file=sys.stderr)
 
-    print(f"Hoàn tất: {ok} thành công, {skip} bỏ qua, {err} lỗi.")
+    summary = f"Hoàn tất: {ok} thành công, {skip} bỏ qua, {err} lỗi."
+    print(summary)
+    if (args.report or len(entries) >= 2) and args.output_dir is not None:
+        rpt = _write_batch_report(
+            args.output_dir.expanduser().resolve(), summary, ok_lines, skip_lines, err_lines
+        )
+        print(f"Báo cáo: {rpt}")
     return 1 if err else 0
 
 

@@ -38,6 +38,7 @@ ALPHA = math.exp(-HOP_SIZE / (SR * NORM_TAU))
 MIN_NB_ERB_FREQS = 2
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_DML_LOCK = threading.Lock()
 
 
 def is_available() -> bool:
@@ -207,6 +208,7 @@ def _denoise_channel_df3(
     mono_48k: Any,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float], None] | None = None,
+    atten_lim_db: float | None = None,
 ) -> Any:
     enc_s, erb_s, df_s = _get_sessions()
     spec, orig_len = _stft(mono_48k)
@@ -222,9 +224,10 @@ def _denoise_channel_df3(
     c_full = np.empty((t_steps, NB_DF, DF_ORDER, 2), dtype=np.float32)
 
     if t_steps <= chunk_t:
-        e0, e1, e2, e3, emb, c0, _ = enc_s.run(None, {"feat_erb": f_erb, "feat_spec": f_spec})
-        m_out = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0]
-        coefs_out = df_s.run(None, {"emb": emb, "c0": c0})[0]
+        with _DML_LOCK:
+            e0, e1, e2, e3, emb, c0, _ = enc_s.run(None, {"feat_erb": f_erb, "feat_spec": f_spec})
+            m_out = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0]
+            coefs_out = df_s.run(None, {"emb": emb, "c0": c0})[0]
         m_full[:] = m_out[0, 0]
         c_full[:] = coefs_out[0].reshape(t_steps, NB_DF, DF_ORDER, 2)
         if progress_cb:
@@ -237,14 +240,15 @@ def _denoise_channel_df3(
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Đã hủy")
             end = min(t_steps, pos + chunk_t)
-            e0, e1, e2, e3, emb, c0, _ = enc_s.run(
-                None,
-                {"feat_erb": f_erb[:, :, pos:end, :], "feat_spec": f_spec[:, :, pos:end, :]},
-            )
-            m_out = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0][0, 0]
-            coefs_out = df_s.run(None, {"emb": emb, "c0": c0})[0][0].reshape(
-                end - pos, NB_DF, DF_ORDER, 2
-            )
+            with _DML_LOCK:
+                e0, e1, e2, e3, emb, c0, _ = enc_s.run(
+                    None,
+                    {"feat_erb": f_erb[:, :, pos:end, :], "feat_spec": f_spec[:, :, pos:end, :]},
+                )
+                m_out = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0][0, 0]
+                coefs_out = df_s.run(None, {"emb": emb, "c0": c0})[0][0].reshape(
+                    end - pos, NB_DF, DF_ORDER, 2
+                )
             if pos == 0:
                 m_full[pos:end] = m_out
                 c_full[pos:end] = coefs_out
@@ -261,6 +265,11 @@ def _denoise_channel_df3(
 
     _, fb_inv = _erb_filterbanks()
     gain_full = np.clip(m_full @ fb_inv, 0.0, 1.0)
+    # Official DeepFilterNet post-filter (beta=0.02) suppresses residual musical noise
+    beta = 0.02
+    pi_val = gain_full * np.sin(np.minimum(gain_full * (np.pi / 2.0), np.pi / 2.0))
+    gain_pf = (1.0 + beta) * gain_full / (1.0 + beta * np.square(gain_full / np.maximum(pi_val, 1e-6)))
+    gain_full = np.clip(np.where(gain_full > 1e-4, gain_pf, 0.0), 0.0, 1.0)
     spec_enh = (spec * gain_full).astype(np.complex64)
 
     # Apply 5-tap complex deep filter to 0..96 bins (0..4.8 kHz) with lookahead=2
@@ -272,6 +281,10 @@ def _denoise_channel_df3(
     for k in range(DF_ORDER):
         df_acc += spec_df_pad[k : k + t_steps] * coefs_c[:, :, k]
     spec_enh[:, :NB_DF] = df_acc
+
+    if atten_lim_db is not None and atten_lim_db > 0.0:
+        lim = 10.0 ** (-atten_lim_db / 20.0)
+        spec_enh = (spec_enh * (1.0 - lim) + spec * lim).astype(np.complex64)
 
     return _istft(spec_enh, orig_len)
 
@@ -320,6 +333,7 @@ def run_df3(
     channels: int = 2,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
+    atten_lim_db: float | None = None,
 ) -> Path:
     """Run full-band 48 kHz DeepFilterNet3 denoising on source and write 48 kHz WAV."""
     if not is_available():
@@ -334,6 +348,8 @@ def run_df3(
             if progress_cb:
                 progress_cb(min(99.9, ((ci + frac) / ch) * 100.0), "DFNet3")
 
-        out_channels.append(_denoise_channel_df3(pcm[:, c_idx], cancel_event, _on_ch))
+        out_channels.append(
+            _denoise_channel_df3(pcm[:, c_idx], cancel_event, _on_ch, atten_lim_db=atten_lim_db)
+        )
     stacked = np.stack(out_channels, axis=1)
     return _encode_48k_wav(stacked, dest_wav, ch)

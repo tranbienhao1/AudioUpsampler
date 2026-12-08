@@ -27,6 +27,7 @@ _MIN_PAD_IN = 1600    # minimum safe chunk length for FlashSR STFT
 
 _GTCRN_NFFT = 512
 _GTCRN_HOP = 256
+_DML_LOCK = threading.Lock()
 
 
 def is_available() -> bool:
@@ -305,10 +306,11 @@ def run_neural_restore(
                 pct = sr_base + (done_chunks / total_chunks) * sr_span
                 progress_cb(min(99.9, pct), "FlashSR")
 
-        sr_channels = [
-            _infer_channel_chunked(sess, in_name, out_name, ch_data, cancel_event, _tick)
-            for ch_data in work_channels
-        ]
+        with _DML_LOCK:
+            sr_channels = [
+                _infer_channel_chunked(sess, in_name, out_name, ch_data, cancel_event, _tick)
+                for ch_data in work_channels
+            ]
         stacked = np.stack(sr_channels, axis=1)
         return _encode_wav(stacked, dest_wav, ch, sample_rate=48000), 48000
 
