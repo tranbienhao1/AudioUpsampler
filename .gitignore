@@ -11,6 +11,8 @@ temp_*/
 models/*.onnx
 models/*.rnnn
 models/df3/*.onnx
+models/roformer/*.onnx
+models/roformer/*.onnx.data
 
 # Sample/output audio files
 *.mp3

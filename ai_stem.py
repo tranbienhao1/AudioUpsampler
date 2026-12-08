@@ -23,6 +23,8 @@ STEM_MODEL_PATH = Path(__file__).with_name("models") / "Kim_Vocal_2.onnx"
 VOC_FT_MODEL_PATH = Path(__file__).with_name("models") / "UVR-MDX-NET-Voc_FT.onnx"
 DEREVERB_MODEL_PATH = Path(__file__).with_name("models") / "Reverb_HQ_By_FoxJoy.onnx"
 DEMUCS_MODEL_PATH = Path(__file__).with_name("models") / "htdemucs_fp16weights.onnx"
+ROFORMER_MODEL_PATH = Path(__file__).with_name("models") / "roformer" / "duality_student_core_t1100.onnx"
+ROFORMER_DATA_PATH = ROFORMER_MODEL_PATH.with_name("duality_student_core_t1100.onnx.data")
 _DEMUCS_SOURCES = ("drums", "bass", "other", "vocals")
 _DEMUCS_SAMPLES = int(7.8 * 44100)  # 343,980 samples
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -67,6 +69,16 @@ def is_dereverb_available() -> bool:
 def is_demucs_available() -> bool:
     """Return True if numpy, onnxruntime, and models/htdemucs_fp16weights.onnx are present."""
     return np is not None and ort is not None and DEMUCS_MODEL_PATH.is_file()
+
+
+def is_roformer_available() -> bool:
+    """Return True if numpy, onnxruntime, and models/roformer/duality_student_core_t1100.onnx(.data) exist."""
+    return (
+        np is not None
+        and ort is not None
+        and ROFORMER_MODEL_PATH.is_file()
+        and ROFORMER_DATA_PATH.is_file()
+    )
 
 
 def _get_providers() -> list[str]:
@@ -723,8 +735,167 @@ def separate_stems_demucs(
 
     acc_out /= float(n_shifts)
     out_dir.mkdir(parents=True, exist_ok=True)
-    paths: dict[str, Path] = {}
-    for idx, name in enumerate(_DEMUCS_SOURCES):
-        stem_lr = np.clip(acc_out[idx].T, -1.0, 1.0)
-        paths[name] = _encode_44k_wav(stem_lr, out_dir / f"{name}.wav")
-    return paths
+    with ThreadPoolExecutor(max_workers=4) as io_ex:
+        futs = {
+            name: io_ex.submit(_encode_44k_wav, np.clip(acc_out[idx].T, -1.0, 1.0), out_dir / f"{name}.wav")
+            for idx, name in enumerate(_DEMUCS_SOURCES)
+        }
+        return {name: fut.result() for name, fut in futs.items()}
+
+
+_ROFORMER_N_FFT = 2048
+_ROFORMER_HOP = 441
+_ROFORMER_FRAMES = 1100
+_ROFORMER_PAD = _ROFORMER_N_FFT // 2
+_ROFORMER_CHUNK = (_ROFORMER_FRAMES - 1) * _ROFORMER_HOP  # 484,659 (~10.99s)
+_ROFORMER_STEP = (_ROFORMER_CHUNK * 3) // 4
+
+
+@lru_cache(maxsize=1)
+def _get_roformer_session() -> Any:
+    if not is_roformer_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/roformer/duality_student_core_t1100.onnx để chạy tách Mel-Band RoFormer."
+        )
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = _CPU_THREADS
+    opts.inter_op_num_threads = 1
+    return ort.InferenceSession(
+        str(ROFORMER_MODEL_PATH),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+
+
+@lru_cache(maxsize=1)
+def _roformer_ola_norm() -> Any:
+    win = np.hanning(_ROFORMER_N_FFT + 1)[:-1].astype(np.float32)
+    win_sq = win * win
+    total_padded = (_ROFORMER_FRAMES - 1) * _ROFORMER_HOP + _ROFORMER_N_FFT
+    norm = np.zeros(total_padded, dtype=np.float32)
+    for i in range(_ROFORMER_FRAMES):
+        st = i * _ROFORMER_HOP
+        norm[st : st + _ROFORMER_N_FFT] += win_sq
+    return np.where(norm > 1e-8, norm, 1.0).astype(np.float32)
+
+
+def _roformer_pack_stft(seg: Any, win: Any) -> Any:
+    """Pack (484659, 2) stereo audio into [1, 2050, 1100, 2] float32 stft_repr."""
+    padded = np.pad(
+        seg,
+        ((_ROFORMER_PAD, _ROFORMER_PAD), (0, 0)),
+        mode="reflect" if len(seg) > _ROFORMER_PAD else "constant",
+    )
+    stft_repr = np.empty((1, (_ROFORMER_N_FFT // 2 + 1) * 2, _ROFORMER_FRAMES, 2), dtype=np.float32)
+    for ch in range(2):
+        frames = np.lib.stride_tricks.sliding_window_view(padded[:, ch], _ROFORMER_N_FFT)[::_ROFORMER_HOP]
+        frames = frames[:_ROFORMER_FRAMES] * win
+        spec = np.fft.rfft(frames, n=_ROFORMER_N_FFT, axis=1).T  # (1025, 1100)
+        stft_repr[0, ch::2, :, 0] = spec.real.astype(np.float32)
+        stft_repr[0, ch::2, :, 1] = spec.imag.astype(np.float32)
+    return stft_repr
+
+
+def _roformer_apply_istft(stft_repr: Any, masks: Any, win: Any, out_len: int) -> Any:
+    """Apply complex masks [1, 2050, 1100, 2] to stft_repr and invert to (out_len, 2)."""
+    s_c = stft_repr[0, :, :, 0] + 1j * stft_repr[0, :, :, 1]
+    m_c = masks[0, :, :, 0] + 1j * masks[0, :, :, 1]
+    masked = (s_c * m_c).astype(np.complex64)
+    total_padded = (_ROFORMER_FRAMES - 1) * _ROFORMER_HOP + _ROFORMER_N_FFT
+    norm = _roformer_ola_norm()
+    out_lr = np.zeros((out_len, 2), dtype=np.float32)
+    for ch in range(2):
+        frames = np.fft.irfft(masked[ch::2, :].T, n=_ROFORMER_N_FFT, axis=1).astype(np.float32) * win
+        buf = np.zeros(total_padded, dtype=np.float32)
+        for i in range(_ROFORMER_FRAMES):
+            st = i * _ROFORMER_HOP
+            buf[st : st + _ROFORMER_N_FFT] += frames[i]
+        buf /= norm
+        out_lr[:, ch] = buf[_ROFORMER_PAD : _ROFORMER_PAD + out_len]
+    return out_lr
+
+
+def separate_stems_roformer(
+    source: Path,
+    vocal_wav: Path,
+    inst_wav: Path,
+    shifts: int = 1,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> tuple[Path, Path]:
+    """Separate vocals/instrumental using Mel-Band RoFormer Student ONNX (44.1 kHz stereo)."""
+    if not is_roformer_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/roformer/duality_student_core_t1100.onnx để chạy Mel-Band RoFormer."
+        )
+    mix = _decode_44k_stereo(source)
+    total_samples = len(mix)
+    sess = _get_roformer_session()
+    win = np.hanning(_ROFORMER_N_FFT + 1)[:-1].astype(np.float32)
+
+    n_shifts = max(1, int(shifts))
+    acc_out = np.zeros_like(mix, dtype=np.float32)
+    overlap_samples = _ROFORMER_CHUNK - _ROFORMER_STEP
+    fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)[:, np.newaxis]
+    fade_out = 1.0 - fade_in
+
+    for k in range(n_shifts):
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Đã hủy")
+        shift_amt = (k * _ROFORMER_CHUNK) // n_shifts
+        if shift_amt > 0:
+            pad_mode = "reflect" if total_samples > shift_amt else "constant"
+            shifted_mix = np.pad(mix, ((shift_amt, 0), (0, 0)), mode=pad_mode)
+        else:
+            shifted_mix = mix
+
+        s_len = len(shifted_mix)
+        pred_shifted = np.zeros((s_len, 2), dtype=np.float32)
+        starts = list(range(0, max(1, s_len - _ROFORMER_CHUNK + 1), _ROFORMER_STEP))
+        if not starts or (starts[-1] + _ROFORMER_CHUNK < s_len):
+            last_st = starts[-1] + _ROFORMER_STEP if starts else 0
+            if last_st < s_len:
+                starts.append(last_st)
+        total_chunks = len(starts)
+
+        def _prep(c_pos: int) -> tuple[int, int, int, Any]:
+            c_end = min(s_len, c_pos + _ROFORMER_CHUNK)
+            seg = shifted_mix[c_pos:c_end]
+            c_len = len(seg)
+            if c_len < _ROFORMER_CHUNK:
+                seg = np.pad(seg, ((0, _ROFORMER_CHUNK - c_len), (0, 0)))
+            return c_pos, c_end, c_len, _roformer_pack_stft(seg, win)
+
+        with ThreadPoolExecutor(max_workers=1) as prep_ex:
+            next_fut = prep_ex.submit(_prep, starts[0])
+            for idx, _ in enumerate(starts):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Đã hủy")
+                c_pos, c_end, c_len, stft_repr = next_fut.result()
+                if idx + 1 < total_chunks:
+                    next_fut = prep_ex.submit(_prep, starts[idx + 1])
+                masks = sess.run(["masks"], {"stft_repr": stft_repr})[0]
+                pred = _roformer_apply_istft(stft_repr, masks, win, c_len)
+                if c_pos == 0:
+                    pred_shifted[c_pos:c_end] = pred
+                else:
+                    ov = min(overlap_samples, c_len)
+                    pred_shifted[c_pos : c_pos + ov] = (
+                        pred_shifted[c_pos : c_pos + ov] * fade_out[:ov] + pred[:ov] * fade_in[:ov]
+                    )
+                    if c_len > ov:
+                        pred_shifted[c_pos + ov : c_end] = pred[ov:c_len]
+                if progress_cb:
+                    overall = ((k + (idx + 1) / total_chunks) / n_shifts) * 100.0
+                    lbl = "RoFormer" if n_shifts == 1 else f"RoFormer({k + 1}/{n_shifts})"
+                    progress_cb(min(99.9, overall), lbl)
+
+        acc_out += pred_shifted[shift_amt : shift_amt + total_samples]
+
+    vocal_out = np.clip(acc_out / float(n_shifts), -1.0, 1.0)
+    inst_out = np.clip(mix - vocal_out, -1.0, 1.0)
+    with ThreadPoolExecutor(max_workers=2) as io_ex:
+        fv = io_ex.submit(_encode_44k_wav, vocal_out, vocal_wav)
+        fi = io_ex.submit(_encode_44k_wav, inst_out, inst_wav)
+        return fv.result(), fi.result()

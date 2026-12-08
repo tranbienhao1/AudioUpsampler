@@ -147,20 +147,50 @@ def compute_musical_profile(
 
     side_mid_db = float(stats.get("side_mid_db", -9.0))
     plr_db = float(stats.get("plr_db", 10.0))
+    lra_lu = float(stats.get("lra_lu", 5.0))
+    phase_corr = float(stats.get("phase_corr", 1.0))
+    lufs = float(stats.get("integrated_lufs", stats.get("lufs", -14.0)))
+    tp_db = float(stats.get("true_peak_db", -1.0))
     r_lo = float(stats.get("rms_low_db", -30.0))
     r_md = float(stats.get("rms_mid_db", -25.0))
+    r_hi = float(stats.get("rms_high_db", -30.0))
+
+    is_acoustic_dynamic = bool(lufs <= -17.5 and tp_db <= -4.0)
 
     if side_mid_db < -11.0:
-        vocal_wet, inst_wet, full_wet, stereo_slev = 0.13, 0.07, 0.065, 1.14
+        vocal_wet, inst_wet, full_wet, stereo_slev = 0.13, 0.07, 0.065, 1.22
     elif side_mid_db < -6.5:
-        vocal_wet, inst_wet, full_wet, stereo_slev = 0.09, 0.05, 0.045, 1.08
+        vocal_wet, inst_wet, full_wet, stereo_slev = 0.09, 0.05, 0.045, 1.12
     else:
         vocal_wet, inst_wet, full_wet, stereo_slev = 0.05, 0.03, 0.030, 1.00
 
-    warmth_db = 0.7 if (r_md > -65.0 and r_lo < r_md + 1.5) else 0.0
-    use_glue = plr_db >= 9.0
-    use_clarity = plr_db < 13.0
-    use_stems = bool(has_stem_ai and duration_sec <= 900.0)
+    if phase_corr < 0.62:
+        stereo_slev = 0.82
+    elif phase_corr < 0.75:
+        stereo_slev = 1.00
+
+    if is_acoustic_dynamic:
+        use_stems = False
+        full_wet = 0.02
+        warmth_db = 0.0
+        use_glue = False
+        use_lowmid_clean = False
+        use_clarity = False
+        use_softclip = False
+        mb_split_hz = 80
+        if phase_corr >= 0.75 and side_mid_db < -11.0:
+            stereo_slev = 1.24
+    else:
+        warmth_db = 0.7 if (r_md > -65.0 and r_lo < r_md + 1.5) else 0.0
+        use_glue = bool(plr_db >= 10.5 and lra_lu >= 5.0 and duration_sec <= 900.0)
+        use_lowmid_clean = bool(r_md > -65.0 and r_lo >= r_md - 1.0 and r_lo <= r_md + 5.5)
+        use_clarity = plr_db < 13.0
+        use_stems = bool(has_stem_ai and duration_sec <= 900.0)
+        use_softclip = True
+        mb_split_hz = 180 if phase_corr < 0.62 else 150
+
+    use_deharsh = bool(not is_acoustic_dynamic and r_md > -65.0 and r_hi > r_md - 2.5)
+    is_bright_mix = bool(r_md > -65.0 and r_hi > r_md - 4.0)
 
     return {
         "enabled": True,
@@ -171,5 +201,11 @@ def compute_musical_profile(
         "stereo_slev": stereo_slev,
         "warmth_db": warmth_db,
         "use_glue": use_glue,
+        "use_deharsh": use_deharsh,
+        "use_lowmid_clean": use_lowmid_clean,
         "use_clarity": use_clarity,
+        "use_softclip": use_softclip,
+        "is_acoustic_dynamic": is_acoustic_dynamic,
+        "is_bright_mix": is_bright_mix,
+        "mb_split_hz": mb_split_hz,
     }
