@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import gc
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import threading
 from typing import Any, Callable
 
@@ -16,29 +18,43 @@ except ImportError:  # pragma: no cover - optional runtime
     ort = None  # type: ignore[assignment]
 
 STEM_MODEL_PATH = Path(__file__).with_name("models") / "Kim_Vocal_2.onnx"
+VOC_FT_MODEL_PATH = Path(__file__).with_name("models") / "UVR-MDX-NET-Voc_FT.onnx"
 DEREVERB_MODEL_PATH = Path(__file__).with_name("models") / "Reverb_HQ_By_FoxJoy.onnx"
 DEMUCS_MODEL_PATH = Path(__file__).with_name("models") / "htdemucs_fp16weights.onnx"
 _DEMUCS_SOURCES = ("drums", "bass", "other", "vocals")
 _DEMUCS_SAMPLES = int(7.8 * 44100)  # 343,980 samples
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _DML_LOCK = threading.Lock()
+_CPU_THREADS = max(4, (os.cpu_count() or 4) - 2)
+_ACTIVE_MDX_PATH: Path | None = None
+_ACTIVE_MDX_SESS: Any = None
 
-_N_FFT = 7680
 _HOP = 1024
-_DIM_F = 3072
-_DIM_T = 256
-_COMPENSATE = 1.009
+_KIM_N_FFT = 7680
+_KIM_DIM_F = 3072
+_KIM_DIM_T = 256
+_KIM_COMPENSATE = 1.009
+
+_VOC_FT_N_FFT = 7680
+_VOC_FT_DIM_F = 3072
+_VOC_FT_DIM_T = 256
+_VOC_FT_COMPENSATE = 1.021
+
+_DEREVERB_N_FFT = 6144
+_DEREVERB_DIM_F = 3072
 _DEREVERB_DIM_T = 512
-_DEREVERB_COMPENSATE = 1.02
+_DEREVERB_COMPENSATE = 1.035
 _DEREVERB_IS_REVERB_STEM = True
-_CHUNK_SAMPLES = (_DIM_T - 1) * _HOP  # 261,120 samples (~5.92s @ 44.1 kHz)
-_STEP_SAMPLES = (_CHUNK_SAMPLES * 3) // 4
-_OVERLAP_SAMPLES = _CHUNK_SAMPLES - _STEP_SAMPLES
 
 
 def is_available() -> bool:
     """Return True if numpy, onnxruntime, and models/Kim_Vocal_2.onnx are present."""
     return np is not None and ort is not None and STEM_MODEL_PATH.is_file()
+
+
+def is_voc_ft_available() -> bool:
+    """Return True if numpy, onnxruntime, and models/UVR-MDX-NET-Voc_FT.onnx are present."""
+    return np is not None and ort is not None and VOC_FT_MODEL_PATH.is_file()
 
 
 def is_dereverb_available() -> bool:
@@ -59,6 +75,9 @@ def _get_providers() -> list[str]:
 
 def _create_session(model_path: Path, opts: Any) -> Any:
     providers = _get_providers()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if "DmlExecutionProvider" in providers:
+        opts.enable_mem_pattern = False
     try:
         return ort.InferenceSession(
             str(model_path),
@@ -67,6 +86,7 @@ def _create_session(model_path: Path, opts: Any) -> Any:
         )
     except Exception:
         if providers != ["CPUExecutionProvider"]:
+            opts.enable_mem_pattern = True
             return ort.InferenceSession(
                 str(model_path),
                 sess_options=opts,
@@ -75,16 +95,64 @@ def _create_session(model_path: Path, opts: Any) -> Any:
         raise
 
 
-@lru_cache(maxsize=1)
+def release_mdx_session() -> None:
+    """Release any resident MDX DirectML session to free VRAM for other AI models."""
+    global _ACTIVE_MDX_PATH, _ACTIVE_MDX_SESS
+    with _DML_LOCK:
+        if _ACTIVE_MDX_SESS is not None:
+            _ACTIVE_MDX_SESS = None
+            _ACTIVE_MDX_PATH = None
+            gc.collect()
+        for mod_name in ("ai_df3", "ai_sr"):
+            mod = sys.modules.get(mod_name)
+            rel = getattr(mod, "release_sessions", None) if mod is not None else None
+            if callable(rel):
+                try:
+                    rel()
+                except Exception:
+                    pass
+
+
+def _get_mdx_session(model_path: Path, missing_msg: str) -> Any:
+    """Keep at most one MDX DirectML session resident in VRAM to avoid Intel iGPU TDR/OOM."""
+    global _ACTIVE_MDX_PATH, _ACTIVE_MDX_SESS
+    if np is None or ort is None or not model_path.is_file():
+        raise RuntimeError(missing_msg)
+    with _DML_LOCK:
+        if _ACTIVE_MDX_SESS is not None and _ACTIVE_MDX_PATH == model_path:
+            return _ACTIVE_MDX_SESS
+        if _ACTIVE_MDX_SESS is not None:
+            _ACTIVE_MDX_SESS = None
+            _ACTIVE_MDX_PATH = None
+            gc.collect()
+        for mod_name in ("ai_df3", "ai_sr"):
+            mod = sys.modules.get(mod_name)
+            rel = getattr(mod, "release_sessions", None) if mod is not None else None
+            if callable(rel):
+                try:
+                    rel()
+                except Exception:
+                    pass
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = _CPU_THREADS
+        opts.inter_op_num_threads = 1
+        _ACTIVE_MDX_SESS = _create_session(model_path, opts)
+        _ACTIVE_MDX_PATH = model_path
+        return _ACTIVE_MDX_SESS
+
+
 def _get_session() -> Any:
-    if not is_available():
-        raise RuntimeError(
-            "Thiếu onnxruntime hoặc models/Kim_Vocal_2.onnx để chạy tách AI Vocal + Beat."
-        )
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
-    opts.inter_op_num_threads = 1
-    return _create_session(STEM_MODEL_PATH, opts)
+    return _get_mdx_session(
+        STEM_MODEL_PATH,
+        "Thiếu onnxruntime hoặc models/Kim_Vocal_2.onnx để chạy tách AI Vocal + Beat.",
+    )
+
+
+def _get_voc_ft_session() -> Any:
+    return _get_mdx_session(
+        VOC_FT_MODEL_PATH,
+        "Thiếu onnxruntime hoặc models/UVR-MDX-NET-Voc_FT.onnx để chạy tách AI Ensemble.",
+    )
 
 
 def _decode_44k_stereo(source: Path) -> Any:
@@ -115,41 +183,62 @@ def _encode_44k_wav(audio: Any, dest_wav: Path) -> Path:
     cmd = [
         ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
         "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "pipe:0",
-        "-c:a", "pcm_s24le", str(dest_wav),
+        "-c:a", "pcm_s24le", "-rf64", "auto", str(dest_wav),
     ]
-    res = subprocess.run(
-        cmd,
-        input=np.asarray(audio, dtype=np.float32).tobytes(),
-        capture_output=True,
-        creationflags=_SUBPROCESS_FLAGS,
+    arr = np.ascontiguousarray(audio, dtype=np.float32)
+    min_bytes = max(1024, len(arr) * 2 * 2)
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
     )
-    if res.returncode or not dest_wav.is_file():
+    err_msg = ""
+    try:
+        assert proc.stdin is not None
+        block = 65536
+        for start in range(0, len(arr), block):
+            proc.stdin.write(arr[start : start + block].tobytes())
+        proc.stdin.close()
+        err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        proc.wait()
+        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
+    except Exception:
+        proc.kill()
+        proc.wait()
         dest_wav.unlink(missing_ok=True)
-        msg = res.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(msg or "FFmpeg ghi WAV stem thất bại")
+        raise
+    if proc.returncode or not dest_wav.is_file() or dest_wav.stat().st_size < min_bytes:
+        dest_wav.unlink(missing_ok=True)
+        raise RuntimeError(err_msg or "FFmpeg ghi WAV stem thất bại hoặc tệp bị rỗng")
     return dest_wav
 
 
-def _stft_stereo(wav_chunk: Any, win: Any, dim_t: int = _DIM_T) -> Any:
+def _stft_stereo(wav_chunk: Any, win: Any, n_fft: int, dim_f: int, dim_t: int) -> Any:
     """Compute (1, 4, dim_f, dim_t) STFT tensor for a ((dim_t - 1)*hop, 2) stereo chunk."""
-    pad_half = _N_FFT // 2
+    pad_half = n_fft // 2
     padded = np.pad(wav_chunk, ((pad_half, pad_half), (0, 0)), mode="reflect" if len(wav_chunk) > pad_half else "constant")
     planes = []
     for ch in range(2):
-        frames = np.lib.stride_tricks.sliding_window_view(padded[:, ch], _N_FFT)[::_HOP]
+        frames = np.lib.stride_tricks.sliding_window_view(padded[:, ch], n_fft)[::_HOP]
         frames = frames[:dim_t] * win
-        spec = np.fft.rfft(frames, n=_N_FFT, axis=1)[:, :_DIM_F].T  # (dim_f, dim_t)
+        spec = np.fft.rfft(frames, n=n_fft, axis=1)[:, :dim_f].T  # (dim_f, dim_t)
         planes.append(spec.real.astype(np.float32))
         planes.append(spec.imag.astype(np.float32))
     return np.stack(planes, axis=0)[np.newaxis, ...]
 
 
-def _istft_stereo(spec_4ch: Any, win: Any, out_len: int, batch_idx: int = 0, dim_t: int = _DIM_T) -> Any:
+def _istft_stereo(
+    spec_4ch: Any,
+    win: Any,
+    out_len: int,
+    n_fft: int,
+    dim_f: int,
+    dim_t: int,
+    batch_idx: int = 0,
+) -> Any:
     """Reconstruct (out_len, 2) stereo PCM from (B, 4, dim_f, dim_t) tensor."""
-    pad_half = _N_FFT // 2
-    full_bins = _N_FFT // 2 + 1
+    pad_half = n_fft // 2
+    full_bins = n_fft // 2 + 1
     chunk_samples = (dim_t - 1) * _HOP
-    total_padded = chunk_samples + _N_FFT
+    total_padded = chunk_samples + n_fft
     win_sq = win * win
     out_lr = np.zeros((out_len, 2), dtype=np.float32)
 
@@ -157,15 +246,15 @@ def _istft_stereo(spec_4ch: Any, win: Any, out_len: int, batch_idx: int = 0, dim
         real = spec_4ch[batch_idx, ch * 2]
         imag = spec_4ch[batch_idx, ch * 2 + 1]
         full_spec = np.zeros((dim_t, full_bins), dtype=np.complex64)
-        full_spec[:, :_DIM_F] = (real + 1j * imag).T
-        time_frames = np.fft.irfft(full_spec, n=_N_FFT, axis=1).astype(np.float32) * win
+        full_spec[:, :dim_f] = (real + 1j * imag).T
+        time_frames = np.fft.irfft(full_spec, n=n_fft, axis=1).astype(np.float32) * win
 
         buf = np.zeros(total_padded, dtype=np.float32)
         norm = np.zeros(total_padded, dtype=np.float32)
         for i in range(dim_t):
             st = i * _HOP
-            buf[st : st + _N_FFT] += time_frames[i]
-            norm[st : st + _N_FFT] += win_sq
+            buf[st : st + n_fft] += time_frames[i]
+            norm[st : st + n_fft] += win_sq
         valid = norm > 1e-8
         buf[valid] /= norm[valid]
         out_lr[:, ch] = buf[pad_half : pad_half + out_len]
@@ -175,6 +264,8 @@ def _istft_stereo(spec_4ch: Any, win: Any, out_len: int, batch_idx: int = 0, dim
 def _run_mdx_chunks(
     sess: Any,
     mix: Any,
+    n_fft: int,
+    dim_f: int,
     dim_t: int,
     compensate: float,
     label: str,
@@ -188,7 +279,7 @@ def _run_mdx_chunks(
 
     in_name = sess.get_inputs()[0].name
     out_name = sess.get_outputs()[0].name
-    win = np.hanning(_N_FFT + 1)[:-1].astype(np.float32)
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
 
     pred_out = np.zeros((total_samples, 2), dtype=np.float32)
     fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)[:, np.newaxis]
@@ -197,7 +288,8 @@ def _run_mdx_chunks(
     total_chunks = max(1, (max(0, total_samples - chunk_samples) + step_samples - 1) // step_samples + 1)
     pos = 0
     chunk_idx = 0
-    batch_size = 2
+    using_dml = "DmlExecutionProvider" in (sess.get_providers() or [])
+    batch_size = 1 if using_dml else 2
     pending: list[tuple[int, int, int, Any]] = []
 
     def _flush_batch() -> None:
@@ -217,11 +309,11 @@ def _run_mdx_chunks(
 
         for idx, (c_pos, c_end, c_len, spec_single) in enumerate(pending):
             if batch_out is not None:
-                pred = _istft_stereo(batch_out, win, c_len, batch_idx=idx, dim_t=dim_t) * compensate
+                pred = _istft_stereo(batch_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=idx) * compensate
             else:
                 with _DML_LOCK:
                     spec_out = sess.run([out_name], {in_name: spec_single})[0]
-                pred = _istft_stereo(spec_out, win, c_len, batch_idx=0, dim_t=dim_t) * compensate
+                pred = _istft_stereo(spec_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=0) * compensate
 
             if c_pos == 0:
                 pred_out[c_pos:c_end] = pred
@@ -247,7 +339,7 @@ def _run_mdx_chunks(
         if seg_len < chunk_samples:
             seg = np.pad(seg, ((0, chunk_samples - seg_len), (0, 0)))
 
-        spec_in = _stft_stereo(seg, win, dim_t=dim_t)
+        spec_in = _stft_stereo(seg, win, n_fft, dim_f, dim_t)
         pending.append((pos, end, seg_len, spec_in))
         if len(pending) >= batch_size or end >= total_samples:
             _flush_batch()
@@ -259,10 +351,57 @@ def _run_mdx_chunks(
     return pred_out
 
 
+def _run_mdx_with_shifts(
+    sess: Any,
+    mix: Any,
+    n_fft: int,
+    dim_f: int,
+    dim_t: int,
+    compensate: float,
+    label: str,
+    shifts: int = 1,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> Any:
+    """Run MDX inference with optional time-shift equivariance (TTA) to eliminate chunk-edge artifacts."""
+    n_shifts = max(1, int(shifts))
+    if n_shifts == 1:
+        return _run_mdx_chunks(
+            sess, mix, n_fft, dim_f, dim_t, compensate, label, cancel_event, progress_cb
+        )
+
+    total_samples = len(mix)
+    chunk_samples = (dim_t - 1) * _HOP
+    acc = np.zeros_like(mix, dtype=np.float32)
+
+    for k in range(n_shifts):
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Đã hủy")
+        shift_amt = (k * chunk_samples) // n_shifts
+        if shift_amt > 0:
+            pad_mode = "reflect" if total_samples > shift_amt else "constant"
+            shifted_mix = np.pad(mix, ((shift_amt, 0), (0, 0)), mode=pad_mode)
+        else:
+            shifted_mix = mix
+
+        def _sub_prog(pct: float, sp: str, pass_idx: int = k) -> None:
+            if progress_cb:
+                overall = ((pass_idx + pct / 100.0) / n_shifts) * 100.0
+                progress_cb(min(99.9, overall), f"{sp}({pass_idx + 1}/{n_shifts})")
+
+        pred_shifted = _run_mdx_chunks(
+            sess, shifted_mix, n_fft, dim_f, dim_t, compensate, label, cancel_event, _sub_prog
+        )
+        acc += pred_shifted[shift_amt : shift_amt + total_samples]
+
+    return acc / float(n_shifts)
+
+
 def separate_stems(
     source: Path,
     vocal_wav: Path,
     inst_wav: Path,
+    shifts: int = 1,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> tuple[Path, Path]:
@@ -272,46 +411,119 @@ def separate_stems(
             "Thiếu onnxruntime hoặc models/Kim_Vocal_2.onnx để tách Vocal/Beat."
         )
     mix = _decode_44k_stereo(source)
-    pred = _run_mdx_chunks(_get_session(), mix, _DIM_T, _COMPENSATE, "StemAI", cancel_event, progress_cb)
+    pred = _run_mdx_with_shifts(
+        _get_session(),
+        mix,
+        _KIM_N_FFT,
+        _KIM_DIM_F,
+        _KIM_DIM_T,
+        _KIM_COMPENSATE,
+        "StemAI",
+        shifts=shifts,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
+    )
     vocal_out = np.clip(pred, -1.0, 1.0)
     inst_out = np.clip(mix - vocal_out, -1.0, 1.0)
     return _encode_44k_wav(vocal_out, vocal_wav), _encode_44k_wav(inst_out, inst_wav)
 
 
-@lru_cache(maxsize=1)
-def _get_dereverb_session() -> Any:
-    if not is_dereverb_available():
+def separate_stems_ensemble(
+    source: Path,
+    vocal_wav: Path,
+    inst_wav: Path,
+    shifts: int = 1,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> tuple[Path, Path]:
+    """Separate vocals/instrumental using dual-model ensemble (Kim_Vocal_2 + UVR-MDX-NET-Voc_FT)."""
+    if not is_available():
         raise RuntimeError(
-            "Thiếu onnxruntime hoặc models/Reverb_HQ_By_FoxJoy.onnx để khử vang AI."
+            "Thiếu onnxruntime hoặc models/Kim_Vocal_2.onnx để tách Vocal/Beat."
         )
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
-    opts.inter_op_num_threads = 1
-    return _create_session(DEREVERB_MODEL_PATH, opts)
+    mix = _decode_44k_stereo(source)
+    has_voc_ft = is_voc_ft_available()
+
+    def _on_kim(pct: float, sp: str) -> None:
+        if progress_cb:
+            progress_cb(pct * (0.50 if has_voc_ft else 1.0), sp)
+
+    pred_kim = _run_mdx_with_shifts(
+        _get_session(),
+        mix,
+        _KIM_N_FFT,
+        _KIM_DIM_F,
+        _KIM_DIM_T,
+        _KIM_COMPENSATE,
+        "KimVocal2",
+        shifts=shifts,
+        cancel_event=cancel_event,
+        progress_cb=_on_kim,
+    )
+
+    if has_voc_ft:
+        def _on_vocft(pct: float, sp: str) -> None:
+            if progress_cb:
+                progress_cb(50.0 + pct * 0.50, sp)
+
+        pred_vocft = _run_mdx_with_shifts(
+            _get_voc_ft_session(),
+            mix,
+            _VOC_FT_N_FFT,
+            _VOC_FT_DIM_F,
+            _VOC_FT_DIM_T,
+            _VOC_FT_COMPENSATE,
+            "VocFT",
+            shifts=shifts,
+            cancel_event=cancel_event,
+            progress_cb=_on_vocft,
+        )
+        vocal_out = np.clip(0.45 * pred_kim + 0.55 * pred_vocft, -1.0, 1.0)
+    else:
+        vocal_out = np.clip(pred_kim, -1.0, 1.0)
+
+    inst_out = np.clip(mix - vocal_out, -1.0, 1.0)
+    return _encode_44k_wav(vocal_out, vocal_wav), _encode_44k_wav(inst_out, inst_wav)
+
+
+def _get_dereverb_session() -> Any:
+    return _get_mdx_session(
+        DEREVERB_MODEL_PATH,
+        "Thiếu onnxruntime hoặc models/Reverb_HQ_By_FoxJoy.onnx để khử vang AI.",
+    )
 
 
 def run_dereverb(
     source: Path,
     dest_wav: Path,
+    shifts: int = 1,
+    wet_mix: float = 0.0,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> Path:
-    """Remove room reverb/echo using Reverb_HQ_By_FoxJoy ONNX and write 44.1 kHz stereo WAV."""
+    """Remove room reverb/echo using Reverb_HQ_By_FoxJoy ONNX (n_fft=6144) and write 44.1 kHz stereo WAV."""
     if not is_dereverb_available():
         raise RuntimeError(
             "Thiếu onnxruntime hoặc models/Reverb_HQ_By_FoxJoy.onnx để khử vang AI."
         )
     mix = _decode_44k_stereo(source)
-    pred = _run_mdx_chunks(
+    pred = _run_mdx_with_shifts(
         _get_dereverb_session(),
         mix,
+        _DEREVERB_N_FFT,
+        _DEREVERB_DIM_F,
         _DEREVERB_DIM_T,
         _DEREVERB_COMPENSATE,
         "DeReverb",
-        cancel_event,
-        progress_cb,
+        shifts=shifts,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
     )
-    dry_out = np.clip(mix - pred, -1.0, 1.0) if _DEREVERB_IS_REVERB_STEM else np.clip(pred, -1.0, 1.0)
+    dry_raw = (mix - pred) if _DEREVERB_IS_REVERB_STEM else pred
+    w = min(1.0, max(0.0, float(wet_mix)))
+    if w > 0.0:
+        dry_raw = dry_raw * (1.0 - w) + mix * w
+    dry_out = np.clip(dry_raw, -1.0, 1.0)
     return _encode_44k_wav(dry_out, dest_wav)
 
 
@@ -323,7 +535,7 @@ def _get_demucs_session() -> Any:
         )
     opts = ort.SessionOptions()
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+    opts.intra_op_num_threads = _CPU_THREADS
     opts.inter_op_num_threads = 1
     return ort.InferenceSession(
         str(DEMUCS_MODEL_PATH),
@@ -343,6 +555,7 @@ def _make_demucs_window(n: int, overlap: int) -> Any:
 def separate_stems_demucs(
     source: Path,
     out_dir: Path,
+    shifts: int = 1,
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
 ) -> dict[str, Path]:
@@ -352,41 +565,59 @@ def separate_stems_demucs(
             "Thiếu onnxruntime hoặc models/htdemucs_fp16weights.onnx để chạy tách 4 lớp Demucs v4."
         )
     mix_lr = _decode_44k_stereo(source)
-    mix = mix_lr.T  # (2, samples)
-    total = mix.shape[1]
+    mix_orig = mix_lr.T  # (2, samples)
+    orig_total = mix_orig.shape[1]
     sess = _get_demucs_session()
     in_name = sess.get_inputs()[0].name
     out_name = sess.get_outputs()[0].name
 
     overlap = _DEMUCS_SAMPLES // 4
     stride = _DEMUCS_SAMPLES - overlap
-    n_chunks = max(1, (total + stride - 1) // stride)
     window = _make_demucs_window(_DEMUCS_SAMPLES, overlap)
+    n_shifts = max(1, int(shifts))
+    acc_out = np.zeros((len(_DEMUCS_SOURCES), 2, orig_total), dtype=np.float32)
 
-    out = np.zeros((len(_DEMUCS_SOURCES), 2, total), dtype=np.float32)
-    weight = np.zeros(total, dtype=np.float32)
-
-    for i in range(n_chunks):
+    for k in range(n_shifts):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Đã hủy")
-        start = i * stride
-        end = min(start + _DEMUCS_SAMPLES, total)
-        chunk = mix[:, start:end]
-        clen = end - start
-        if clen < _DEMUCS_SAMPLES:
-            chunk = np.pad(chunk, ((0, 0), (0, _DEMUCS_SAMPLES - clen)), mode="constant")
-        x = chunk[np.newaxis, ...].astype(np.float32, copy=False)
-        stems = sess.run([out_name], {in_name: x})[0][0]  # (4, 2, N)
-        w = window[:clen]
-        out[:, :, start:end] += stems[:, :, :clen] * w
-        weight[start:end] += w
-        if progress_cb:
-            progress_cb(min(99.9, ((i + 1) / n_chunks) * 100.0), "Demucs4")
+        shift_amt = (k * _DEMUCS_SAMPLES) // n_shifts
+        if shift_amt > 0:
+            pad_mode = "reflect" if orig_total > shift_amt else "constant"
+            mix = np.pad(mix_orig, ((0, 0), (shift_amt, 0)), mode=pad_mode)
+        else:
+            mix = mix_orig
 
-    out /= np.maximum(weight, 1e-8)
+        total = mix.shape[1]
+        n_chunks = max(1, (total + stride - 1) // stride)
+        out = np.zeros((len(_DEMUCS_SOURCES), 2, total), dtype=np.float32)
+        weight = np.zeros(total, dtype=np.float32)
+
+        for i in range(n_chunks):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Đã hủy")
+            start = i * stride
+            end = min(start + _DEMUCS_SAMPLES, total)
+            chunk = mix[:, start:end]
+            clen = end - start
+            if clen < _DEMUCS_SAMPLES:
+                chunk = np.pad(chunk, ((0, 0), (0, _DEMUCS_SAMPLES - clen)), mode="constant")
+            x = chunk[np.newaxis, ...].astype(np.float32, copy=False)
+            stems = sess.run([out_name], {in_name: x})[0][0]  # (4, 2, N)
+            w = window[:clen]
+            out[:, :, start:end] += stems[:, :, :clen] * w
+            weight[start:end] += w
+            if progress_cb:
+                overall = ((k + (i + 1) / n_chunks) / n_shifts) * 100.0
+                lbl = "Demucs4" if n_shifts == 1 else f"Demucs4({k + 1}/{n_shifts})"
+                progress_cb(min(99.9, overall), lbl)
+
+        out /= np.maximum(weight, 1e-8)
+        acc_out += out[:, :, shift_amt : shift_amt + orig_total]
+
+    acc_out /= float(n_shifts)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     for idx, name in enumerate(_DEMUCS_SOURCES):
-        stem_lr = np.clip(out[idx].T, -1.0, 1.0)
+        stem_lr = np.clip(acc_out[idx].T, -1.0, 1.0)
         paths[name] = _encode_44k_wav(stem_lr, out_dir / f"{name}.wav")
     return paths

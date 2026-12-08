@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import gc
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +17,7 @@ except ImportError:  # pragma: no cover - optional runtime
     ort = None  # type: ignore[assignment]
 
 FLASHSR_MODEL_PATH = Path(__file__).with_name("models") / "flashsr.onnx"
+NOVASR_MODEL_PATH = Path(__file__).with_name("models") / "novasr.onnx"
 GTCRN_MODEL_PATH = Path(__file__).with_name("models") / "gtcrn.onnx"
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -28,11 +30,17 @@ _MIN_PAD_IN = 1600    # minimum safe chunk length for FlashSR STFT
 _GTCRN_NFFT = 512
 _GTCRN_HOP = 256
 _DML_LOCK = threading.Lock()
+_CPU_THREADS = max(4, (os.cpu_count() or 4) - 2)
 
 
 def is_available() -> bool:
     """Return True if onnxruntime, numpy, and models/flashsr.onnx are ready."""
     return np is not None and ort is not None and FLASHSR_MODEL_PATH.is_file()
+
+
+def is_novasr_available() -> bool:
+    """Return True if onnxruntime, numpy, and models/novasr.onnx are ready."""
+    return np is not None and ort is not None and NOVASR_MODEL_PATH.is_file()
 
 
 def is_gtcrn_available() -> bool:
@@ -48,6 +56,7 @@ def _get_providers() -> list[str]:
 
 def _create_session(model_path: Path, opts: Any) -> Any:
     providers = _get_providers()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     try:
         return ort.InferenceSession(
             str(model_path),
@@ -68,13 +77,32 @@ def _create_session(model_path: Path, opts: Any) -> Any:
 def _get_session() -> Any:
     if not is_available():
         raise RuntimeError(
-            "Thiếu onnxruntime hoặc models/flashsr.onnx. "
-            "Chạy 'py -m pip install onnxruntime-directml' và đảm bảo có models/flashsr.onnx."
+            "Thiếu onnxruntime hoặc models/flashsr.onnx để chạy Tái tạo AI (FlashSR)."
         )
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+    opts.intra_op_num_threads = _CPU_THREADS
     opts.inter_op_num_threads = 1
     return _create_session(FLASHSR_MODEL_PATH, opts)
+
+
+@lru_cache(maxsize=1)
+def _get_novasr_session() -> Any:
+    if not is_novasr_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/novasr.onnx để chạy Tái tạo AI Siêu tốc (NovaSR)."
+        )
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = _CPU_THREADS
+    opts.inter_op_num_threads = 1
+    return _create_session(NOVASR_MODEL_PATH, opts)
+
+
+def release_sessions() -> None:
+    """Release cached FlashSR/NovaSR DirectML sessions to free VRAM for other AI models."""
+    with _DML_LOCK:
+        _get_session.cache_clear()
+        _get_novasr_session.cache_clear()
+        gc.collect()
 
 
 @lru_cache(maxsize=1)
@@ -84,7 +112,8 @@ def _get_gtcrn_session() -> Any:
             "Thiếu onnxruntime hoặc models/gtcrn.onnx để chạy khử nhiễu AI GTCRN."
         )
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = _CPU_THREADS
     opts.inter_op_num_threads = 1
     return ort.InferenceSession(
         str(GTCRN_MODEL_PATH),
@@ -123,18 +152,31 @@ def _encode_wav(audio: Any, dest_wav: Path, channels: int, sample_rate: int = 48
     cmd = [
         ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
         "-f", "f32le", "-ar", str(sample_rate), "-ac", str(channels), "-i", "pipe:0",
-        "-c:a", "pcm_s24le", str(dest_wav),
+        "-c:a", "pcm_s24le", "-rf64", "auto", str(dest_wav),
     ]
-    res = subprocess.run(
-        cmd,
-        input=np.asarray(audio, dtype=np.float32).tobytes(),
-        capture_output=True,
-        creationflags=_SUBPROCESS_FLAGS,
+    arr = np.ascontiguousarray(audio, dtype=np.float32)
+    min_bytes = max(1024, len(arr) * channels * 2)
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
     )
-    if res.returncode or not dest_wav.is_file():
+    err_msg = ""
+    try:
+        assert proc.stdin is not None
+        block = 65536
+        for start in range(0, len(arr), block):
+            proc.stdin.write(arr[start : start + block].tobytes())
+        proc.stdin.close()
+        err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        proc.wait()
+        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
+    except Exception:
+        proc.kill()
+        proc.wait()
         dest_wav.unlink(missing_ok=True)
-        msg = res.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(msg or "FFmpeg ghi WAV từ AI thất bại")
+        raise
+    if proc.returncode or not dest_wav.is_file() or dest_wav.stat().st_size < min_bytes:
+        dest_wav.unlink(missing_ok=True)
+        raise RuntimeError(err_msg or "FFmpeg ghi WAV từ AI thất bại hoặc tệp WAV bị rỗng")
     return dest_wav
 
 
@@ -316,6 +358,185 @@ def run_neural_restore(
 
     stacked = np.stack(work_channels, axis=1)
     return _encode_wav(stacked, dest_wav, ch, sample_rate=16000), 16000
+
+
+def _infer_novasr_channel(
+    sess: Any,
+    in_name: str,
+    out_name: str,
+    mono: Any,
+    cancel_event: threading.Event | None,
+    on_chunk_done: Callable[[], None] | None,
+) -> Any:
+    """Run NovaSR (16 kHz -> 48 kHz, output length 3*N-4) with overlap-add."""
+    total_in = len(mono)
+    target_out = total_in * _RATIO
+    out = np.zeros(target_out, dtype=np.float32)
+    overlap_out = _OVERLAP_IN * _RATIO
+    fade_in = np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)
+    fade_out = 1.0 - fade_in
+
+    pos = 0
+    while pos < total_in:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Đã hủy")
+        end = min(total_in, pos + _CHUNK_IN)
+        chunk = mono[pos:end]
+        orig_len = len(chunk)
+        # Pad right by at least 4 samples (and ensure >= _MIN_PAD_IN) so 3*len-4 >= orig_len*3
+        pad = max(4, _MIN_PAD_IN - orig_len)
+        buf = np.pad(chunk, (0, pad))
+        pred = sess.run([out_name], {in_name: buf.reshape(1, 1, -1)})[0].reshape(-1)
+        pred = pred[: orig_len * _RATIO]
+
+        out_start = pos * _RATIO
+        out_end = min(target_out, out_start + len(pred))
+        seg_len = out_end - out_start
+
+        if pos == 0:
+            out[out_start:out_end] = pred[:seg_len]
+        else:
+            ov = min(overlap_out, seg_len)
+            out[out_start : out_start + ov] = (
+                out[out_start : out_start + ov] * fade_out[:ov] + pred[:ov] * fade_in[:ov]
+            )
+            if seg_len > ov:
+                out[out_start + ov : out_end] = pred[ov:seg_len]
+
+        if on_chunk_done:
+            on_chunk_done()
+        if end >= total_in:
+            break
+        pos += _STEP_IN
+
+    return np.clip(out, -1.0, 1.0)
+
+
+def run_novasr(
+    source: Path,
+    dest_wav: Path,
+    channels: int = 2,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> Path:
+    """Stream NovaSR ONNX (~10x realtime on DirectML, low RAM) 16 kHz -> 48 kHz WAV."""
+    if not is_novasr_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/novasr.onnx để chạy Tái tạo AI Siêu tốc (NovaSR)."
+        )
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Không tìm thấy FFmpeg trong PATH.")
+
+    ch = max(1, min(2, int(channels or 2)))
+    pcm = _decode_16k_f32(source, ch, pre_clean=False)
+    total_in = len(pcm)
+
+    sess = _get_novasr_session()
+    in_name = sess.get_inputs()[0].name
+    out_name = sess.get_outputs()[0].name
+    cpu_sess: Any = None
+
+    overlap_out = _OVERLAP_IN * _RATIO
+    fade_in = np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)[:, np.newaxis]
+    fade_out = 1.0 - fade_in
+    total_chunks = max(1, (max(0, total_in - _CHUNK_IN) + _STEP_IN - 1) // _STEP_IN + 1)
+
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
+        "-f", "f32le", "-ar", "48000", "-ac", str(ch), "-i", "pipe:0",
+        "-c:a", "pcm_s24le", "-rf64", "auto", str(dest_wav),
+    ]
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
+    )
+
+    prev_tail: Any = None
+    done_chunks = 0
+    pos = 0
+    err_msg = ""
+    try:
+        assert proc.stdin is not None
+        while pos < total_in:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Đã hủy")
+            end = min(total_in, pos + _CHUNK_IN)
+            seg = pcm[pos:end]
+            orig_len = len(seg)
+            pad = max(4, _MIN_PAD_IN - orig_len)
+            target_seg_out = orig_len * _RATIO
+
+            def _infer_seg(active_sess: Any) -> Any:
+                cols = []
+                for c in range(ch):
+                    buf = np.pad(seg[:, c], (0, pad))
+                    pr = active_sess.run([out_name], {in_name: buf.reshape(1, 1, -1)})[0].reshape(-1)
+                    cols.append(pr[:target_seg_out])
+                return np.stack(cols, axis=1).astype(np.float32, copy=False)
+
+            if cpu_sess is None:
+                with _DML_LOCK:
+                    pred_lr = _infer_seg(sess)
+                seg_peak = float(np.max(np.abs(seg)))
+                ok = bool(np.all(np.isfinite(pred_lr))) and (
+                    float(np.max(np.abs(pred_lr))) >= 1e-6 or seg_peak < 1e-4
+                )
+                if not ok:
+                    opts = ort.SessionOptions()
+                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    opts.intra_op_num_threads = _CPU_THREADS
+                    opts.inter_op_num_threads = 1
+                    cpu_sess = ort.InferenceSession(
+                        str(NOVASR_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
+                    )
+                    pred_lr = _infer_seg(cpu_sess)
+            else:
+                pred_lr = _infer_seg(cpu_sess)
+
+            is_last = end >= total_in
+            if prev_tail is None:
+                if is_last or len(pred_lr) <= overlap_out:
+                    to_write = pred_lr
+                else:
+                    to_write = pred_lr[:-overlap_out]
+                    prev_tail = pred_lr[-overlap_out:].copy()
+            else:
+                ov = min(overlap_out, len(pred_lr), len(prev_tail))
+                blended = prev_tail[:ov] * fade_out[:ov] + pred_lr[:ov] * fade_in[:ov]
+                rest = pred_lr[ov:]
+                if is_last or len(rest) <= overlap_out:
+                    to_write = np.concatenate([blended, rest], axis=0) if len(rest) else blended
+                    prev_tail = None
+                else:
+                    to_write = np.concatenate([blended, rest[:-overlap_out]], axis=0)
+                    prev_tail = rest[-overlap_out:].copy()
+
+            if len(to_write):
+                proc.stdin.write(np.ascontiguousarray(np.clip(to_write, -1.0, 1.0), dtype=np.float32).tobytes())
+
+            done_chunks += 1
+            if progress_cb:
+                progress_cb(min(99.9, (done_chunks / total_chunks) * 100.0), "NovaSR")
+            if is_last:
+                break
+            pos += _STEP_IN
+
+        proc.stdin.close()
+        err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        proc.wait()
+        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
+    except Exception:
+        proc.kill()
+        proc.wait()
+        dest_wav.unlink(missing_ok=True)
+        raise
+
+    min_bytes = max(1024, total_in * _RATIO * ch * 2)
+    if proc.returncode or not dest_wav.is_file() or dest_wav.stat().st_size < min_bytes:
+        dest_wav.unlink(missing_ok=True)
+        raise RuntimeError(err_msg or "FFmpeg ghi WAV NovaSR thất bại hoặc tệp bị rỗng")
+    return dest_wav
 
 
 def run_flashsr(

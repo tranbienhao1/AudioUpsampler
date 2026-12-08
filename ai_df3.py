@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import threading
 from functools import lru_cache
+import gc
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,6 +40,7 @@ MIN_NB_ERB_FREQS = 2
 
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 _DML_LOCK = threading.Lock()
+_CPU_THREADS = max(4, (os.cpu_count() or 4) - 2)
 
 
 def is_available() -> bool:
@@ -57,10 +59,14 @@ def _create_session(model_path: Path, opts: Any) -> Any:
         if ort is not None and "DmlExecutionProvider" in ort.get_available_providers()
         else ["CPUExecutionProvider"]
     )
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if "DmlExecutionProvider" in provs:
+        opts.enable_mem_pattern = False
     try:
         return ort.InferenceSession(str(model_path), sess_options=opts, providers=provs)
     except Exception:
         if provs != ["CPUExecutionProvider"]:
+            opts.enable_mem_pattern = True
             return ort.InferenceSession(
                 str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
             )
@@ -74,13 +80,20 @@ def _get_sessions() -> tuple[Any, Any, Any]:
             "Thiếu onnxruntime hoặc models/df3/{enc,erb_dec,df_dec}.onnx để chạy DeepFilterNet3."
         )
     opts = ort.SessionOptions()
-    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+    opts.intra_op_num_threads = _CPU_THREADS
     opts.inter_op_num_threads = 1
     return (
         _create_session(ENC_PATH, opts),
         _create_session(ERB_DEC_PATH, opts),
         _create_session(DF_DEC_PATH, opts),
     )
+
+
+def release_sessions() -> None:
+    """Release cached DFNet3 DirectML sessions to free VRAM for other AI models."""
+    with _DML_LOCK:
+        _get_sessions.cache_clear()
+        gc.collect()
 
 
 @lru_cache(maxsize=1)
@@ -312,18 +325,34 @@ def _encode_48k_wav(audio_lr: Any, dest_wav: Path, channels: int) -> Path:
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg.")
     dest_wav.parent.mkdir(parents=True, exist_ok=True)
-    res = subprocess.run(
-        [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-f", "f32le", "-ar", str(SR), "-ac", str(channels), "-i", "pipe:0",
-            "-c:a", "pcm_f32le", str(dest_wav),
-        ],
-        input=audio_lr.astype(np.float32, copy=False).tobytes(),
-        capture_output=True,
-        creationflags=_SUBPROCESS_FLAGS,
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-f", "f32le", "-ar", str(SR), "-ac", str(channels), "-i", "pipe:0",
+        "-c:a", "pcm_f32le", "-rf64", "auto", str(dest_wav),
+    ]
+    arr = np.ascontiguousarray(audio_lr, dtype=np.float32)
+    min_bytes = max(1024, len(arr) * channels * 2)
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
     )
-    if res.returncode:
-        raise RuntimeError(res.stderr.decode("utf-8", "replace").strip() or "FFmpeg encode WAV thất bại")
+    err_msg = ""
+    try:
+        assert proc.stdin is not None
+        block = 65536
+        for start in range(0, len(arr), block):
+            proc.stdin.write(arr[start : start + block].tobytes())
+        proc.stdin.close()
+        err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        proc.wait()
+        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
+    except Exception:
+        proc.kill()
+        proc.wait()
+        dest_wav.unlink(missing_ok=True)
+        raise
+    if proc.returncode or not dest_wav.is_file() or dest_wav.stat().st_size < min_bytes:
+        dest_wav.unlink(missing_ok=True)
+        raise RuntimeError(err_msg or "FFmpeg encode WAV thất bại hoặc tệp bị rỗng")
     return dest_wav
 
 
