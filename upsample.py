@@ -57,6 +57,7 @@ CLEAN_PRESETS: dict[str, str] = {
     "off": "",
     "auto": "",
     "stem_pro": "",
+    "stem_demucs": "",
     "restore_pro": "",
     "ai": "",
     "deep": "",
@@ -73,8 +74,8 @@ CLEAN_PRESETS: dict[str, str] = {
         "0.008,0.1 6 -45/-45,-24/-24,-10/-13,0/-5 4000 | "
         "0.004,0.08 6 -45/-45,-22/-22,-10/-14,0/-6 20000'"
     ),
-    "music": "highpass=f=20:poles=2,adeclick,afftdn=nr=20:nf=-26:tn=1",
-    "enhance": "highpass=f=20:poles=2,adeclick,afftdn=nr=20:nf=-26:tn=1",
+    "music": "highpass=f=20:poles=2,afftdn=nr=20:nf=-26:tn=1",
+    "enhance": "highpass=f=20:poles=2,afftdn=nr=20:nf=-26:tn=1",
     "hiss": "",
     "voice": "",
     "vinyl": (
@@ -87,7 +88,8 @@ CLEAN_LABEL_TO_KEY: dict[str, str] = {
     "Tắt": "off",
     "Tự động (Thông minh)": "auto",
     "Tách AI Vocal + Beat (Xử lý riêng từng lớp)": "stem_pro",
-    "Phục chế toàn diện (GTCRN + FlashSR + Bass Mono)": "restore_pro",
+    "Tách AI 4 lớp Demucs v4 (Vocal/Drums/Bass/Other)": "stem_demucs",
+    "Phục chế toàn diện (DeepFilterNet3 48k + Bass Mono)": "restore_pro",
     "Khử nhiễu AI (RNNoise)": "ai",
     "Khử nhiễu cực mạnh (AI + FFT 3 tầng)": "deep",
     "Tái tạo AI Super-Res (FlashSR)": "ai_sr",
@@ -104,7 +106,8 @@ CLEAN_DESCRIPTIONS: dict[str, str] = {
     "off": "Chỉ upsample thuần túy bằng bộ lọc độ chính xác cao, không can thiệp tín hiệu.",
     "auto": "Thông minh & Sạch: sửa pha, ù 50/60 Hz, lệch L/R, EQ thích ứng 3 dải theo từng bài + chống clip.",
     "stem_pro": "Dùng AI Kim_Vocal_2 tách riêng Vocal (lọc FFT mạnh + Gate + De-Esser) & Beat (cắt đục 220Hz + FFT) rồi trộn lại.",
-    "restore_pro": "Chuỗi toàn diện: Cắt lặng đầu + GTCRN AI + Khử vang + FlashSR 13k+ + Bass Mono <120Hz.",
+    "stem_demucs": "Dùng AI Demucs v4 tách riêng 4 lớp (Vocal / Drums / Bass Mono / Nhạc cụ) để xử lý độc lập rồi trộn lại.",
+    "restore_pro": "Chuỗi toàn diện: DeepFilterNet3 AI 48kHz full-band (hoặc GTCRN+FlashSR) + Cắt lặng + Khử vang + Bass Mono.",
     "ai": "Khử nhiễu 2 tầng: FFT (-26 dB) + mạng nơ-ron RNNoise (mix 0.95) + limiter.",
     "deep": "Khử nhiễu 3 tầng cực mạnh (FFT nr=28 + AI RNNoise 1.0 + FFT nr=14) giảm tới ~40 dB nhiễu.",
     "ai_sr": "Làm sạch nhiễu nền rồi dùng FlashSR (ONNX) tái tạo dải tần cao bị cắt do nén.",
@@ -260,6 +263,67 @@ def _extract_lr_rms(main_block: str) -> tuple[float | None, float | None]:
     return ch1, ch2
 
 
+def _estimate_noise_profile(
+    source: Path, duration: float = 0.0, channels: int = 2
+) -> tuple[float, float, float, float]:
+    """Estimate high-band noise floor, spectral flatness, stereo side/mid ratio, and speech dynamics."""
+    try:
+        import numpy as np
+    except Exception:
+        return -46.0, 0.3, 0.0, 0.0
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return -46.0, 0.3, 0.0, 0.0
+
+    ch = max(1, min(2, int(channels or 2)))
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+    if duration > 45.0:
+        cmd += ["-ss", f"{max(0.0, duration / 2.0 - 15.0):.1f}", "-t", "30"]
+    cmd += ["-i", str(source), "-f", "f32le", "-ac", str(ch), "-ar", "22050", "pipe:1"]
+    res = subprocess.run(cmd, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
+    if res.returncode or not res.stdout:
+        return -46.0, 0.3, 0.0, 0.0
+
+    pcm = np.frombuffer(res.stdout, dtype=np.float32).reshape(-1, ch)
+    if ch == 2:
+        mid = 0.5 * (pcm[:, 0] + pcm[:, 1])
+        side = 0.5 * (pcm[:, 0] - pcm[:, 1])
+        mid_rms = float(np.sqrt(np.mean(mid * mid))) + 1e-12
+        side_rms = float(np.sqrt(np.mean(side * side))) + 1e-12
+        side_mid_db = round(20.0 * math.log10(side_rms / mid_rms), 1)
+        x = mid
+    else:
+        side_mid_db = -99.0
+        x = pcm[:, 0]
+
+    pad = int(0.15 * 22050)
+    if len(x) > 3 * pad:
+        x = x[pad:-pad]
+    hop = 1024
+    n = len(x) // hop
+    if n < 8:
+        return -80.0, 0.0, side_mid_db, 0.0
+
+    frames = x[: n * hop].reshape(n, hop)
+    all_rms_db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-12)
+    speech_dyn_db = round(float(np.percentile(all_rms_db, 90) - np.percentile(all_rms_db, 20)), 1)
+
+    win = np.hanning(hop).astype(np.float32)
+    spec = np.abs(np.fft.rfft(frames * win, axis=1)) ** 2
+    freqs = np.fft.rfftfreq(hop, 1.0 / 22050)
+    hi_mask = (freqs >= 3000) & (freqs <= 10000)
+    hi_pow = spec[:, hi_mask] + 1e-20
+    scale = float(np.sum(win) ** 2) * 0.25
+    hi_rms_db = 10.0 * np.log10(np.sum(hi_pow, axis=1) / scale + 1e-12)
+
+    k = max(2, int(n * 0.15))
+    q_idx = np.argsort(hi_rms_db)[:k]
+    noise_db = float(np.median(hi_rms_db[q_idx]))
+    q_pow = hi_pow[q_idx]
+    flatness = float(np.median(np.exp(np.mean(np.log(q_pow), axis=1)) / np.mean(q_pow, axis=1)))
+    return round(noise_db, 1), round(flatness, 3), side_mid_db, speech_dyn_db
+
+
 def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> dict[str, Any]:
     """Analyze signal metrics, 50/60 Hz hum, L/R balance, HF deficit, phase, LUFS, and True Peak."""
     ffmpeg = shutil.which("ffmpeg")
@@ -274,7 +338,7 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
     is_stereo = channels == 2
     if is_stereo:
         filter_complex = (
-            "[0:a:0]asplit=8[m][b50][b60][b85][lo][md][hi][ph];"
+            "[0:a:0]asplit=9[m][b50][b60][b85][lo][md][hi][air][ph];"
             "[m]astats=metadata=0:reset=0,ebur128=peak=true[o0];"
             "[b50]bandpass=f=50:width_type=q:w=15,astats=metadata=0:reset=0[o1];"
             "[b60]bandpass=f=60:width_type=q:w=15,astats=metadata=0:reset=0[o2];"
@@ -282,26 +346,29 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
             "[lo]bandpass=f=110:width_type=q:w=0.8,astats=metadata=0:reset=0[o4];"
             "[md]bandpass=f=900:width_type=q:w=0.6,astats=metadata=0:reset=0[o5];"
             "[hi]bandpass=f=6000:width_type=q:w=0.7,astats=metadata=0:reset=0[o6];"
-            "[ph]aphasemeter=video=0,ametadata=mode=print:key=lavfi.aphasemeter.phase[o7]"
+            "[air]bandpass=f=19000:width_type=q:w=12,astats=metadata=0:reset=0[o7];"
+            "[ph]asetnsamples=n=8192,aphasemeter=video=0,ametadata=mode=print:key=lavfi.aphasemeter.phase[o8]"
         )
         maps = [
             "-map", "[o0]", "-map", "[o1]", "-map", "[o2]", "-map", "[o3]",
             "-map", "[o4]", "-map", "[o5]", "-map", "[o6]", "-map", "[o7]",
+            "-map", "[o8]",
         ]
     else:
         filter_complex = (
-            "[0:a:0]asplit=7[m][b50][b60][b85][lo][md][hi];"
+            "[0:a:0]asplit=8[m][b50][b60][b85][lo][md][hi][air];"
             "[m]astats=metadata=0:reset=0,ebur128=peak=true[o0];"
             "[b50]bandpass=f=50:width_type=q:w=15,astats=metadata=0:reset=0[o1];"
             "[b60]bandpass=f=60:width_type=q:w=15,astats=metadata=0:reset=0[o2];"
             "[b85]bandpass=f=85:width_type=q:w=10,astats=metadata=0:reset=0[o3];"
             "[lo]bandpass=f=110:width_type=q:w=0.8,astats=metadata=0:reset=0[o4];"
             "[md]bandpass=f=900:width_type=q:w=0.6,astats=metadata=0:reset=0[o5];"
-            "[hi]bandpass=f=6000:width_type=q:w=0.7,astats=metadata=0:reset=0[o6]"
+            "[hi]bandpass=f=6000:width_type=q:w=0.7,astats=metadata=0:reset=0[o6];"
+            "[air]bandpass=f=19000:width_type=q:w=12,astats=metadata=0:reset=0[o7]"
         )
         maps = [
             "-map", "[o0]", "-map", "[o1]", "-map", "[o2]", "-map", "[o3]",
-            "-map", "[o4]", "-map", "[o5]", "-map", "[o6]",
+            "-map", "[o4]", "-map", "[o5]", "-map", "[o6]", "-map", "[o7]",
         ]
 
     cmd += ["-i", str(source), "-filter_complex", filter_complex, *maps, "-f", "null", "-"]
@@ -322,6 +389,7 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
     lo_blk = blocks[4] if len(blocks) > 4 else ""
     md_blk = blocks[5] if len(blocks) > 5 else ""
     hi_blk = blocks[6] if len(blocks) > 6 else ""
+    air_blk = blocks[7] if len(blocks) > 7 else ""
 
     peak_main = _extract_stat(main_blk, r"Peak level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
     rms_main = _extract_stat(main_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
@@ -331,6 +399,8 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
     rms_low = _extract_stat(lo_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
     rms_mid = _extract_stat(md_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
     rms_high = _extract_stat(hi_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_air = _extract_stat(air_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    hf_cutoff = rms_high > -75.0 and (rms_air < -85.0 or (rms_high - rms_air) > 22.0)
 
     ref_low = max(rms_85, rms_main - 22.0)
     hum_50 = rms_50 > -40.0 and rms_50 > (ref_low + 12.0)
@@ -343,6 +413,17 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
 
     rms_l, rms_r = _extract_lr_rms(main_blk)
     lr_diff = (rms_l - rms_r) if (rms_l is not None and rms_r is not None) else 0.0
+    noise_hi_db, noise_flatness, side_mid_db, speech_dyn_db = _estimate_noise_profile(
+        source, duration, channels
+    )
+    is_noisy_speech = (
+        rms_mid > -65.0
+        and rms_low < (rms_mid - 6.0)
+        and (channels == 1 or side_mid_db < -16.0)
+        and speech_dyn_db > 12.0
+        and noise_hi_db >= -45.0
+        and noise_flatness >= 0.22
+    )
 
     return {
         "dc_offset": _extract_stat(main_blk, r"DC offset:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", 0.0),
@@ -359,11 +440,18 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
         "rms_low_db": rms_low,
         "rms_mid_db": rms_mid,
         "rms_high_db": rms_high,
+        "rms_air_db": rms_air,
+        "hf_cutoff": hf_cutoff,
         "phase_corr": phase_corr,
         "phase_inverted": phase_inverted,
         "rms_left_db": rms_l,
         "rms_right_db": rms_r,
         "lr_diff_db": lr_diff,
+        "noise_hi_db": noise_hi_db,
+        "noise_flatness": noise_flatness,
+        "side_mid_db": side_mid_db,
+        "speech_dyn_db": speech_dyn_db,
+        "is_noisy_speech": is_noisy_speech,
     }
 
 
@@ -385,6 +473,10 @@ def build_auto_filters(
 
     if abs(float(stats["dc_offset"])) > 0.001:
         notes.append(f"DC={stats['dc_offset']:.4f}")
+
+    if float(stats.get("flat_factor", 0.0)) > 0.0:
+        pre.append("adeclip")
+        notes.append("declip")
 
     if stats.get("hum_50"):
         pre.append("bandreject=f=50:width_type=q:w=25")
@@ -430,22 +522,90 @@ def build_auto_filters(
             notes.append("eq_tame")
 
     if not skip_denoise:
-        pre.extend([
-            "adeclick",
-            "afftdn=nr=22:nf=-25:tn=1",
-            "compand=attacks=0.015:decays=0.22:points=-80/-100|-44/-58|-34/-34|0/0",
-        ])
-        notes.append("denoise(strong)")
+        if float(stats.get("flat_factor", 0.0)) > 0.0 or float(stats.get("crest_db", 0.0)) > 22.0:
+            pre.append("adeclick")
+        noise_hi = float(stats.get("noise_hi_db", -46.0))
+        flatness = float(stats.get("noise_flatness", 0.3))
+        if noise_hi < -54.0 or flatness < 0.18:
+            pre.append("afftdn=nr=10:nf=-42:tn=1")
+            notes.append("denoise(light)")
+        elif noise_hi < -42.0:
+            pre.extend([
+                "afftdn=nr=18:nf=-30:tn=1",
+                "compand=attacks=0.015:decays=0.22:points=-80/-96|-50/-58|-38/-38|0/0",
+            ])
+            notes.append("denoise(medium)")
+        elif noise_hi < -28.0:
+            pre.extend([
+                "afftdn=nr=24:nf=-24:tn=1",
+                "compand=attacks=0.015:decays=0.22:points=-80/-100|-44/-58|-34/-34|0/0",
+            ])
+            notes.append("denoise(heavy)")
+        else:
+            pre.extend([
+                "afftdn=nr=28:nf=-20:tn=1",
+                "compand=attacks=0.015:decays=0.22:points=-80/-100|-42/-58|-32/-32|0/0",
+                "afftdn=nr=10:nf=-34:tn=1",
+            ])
+            notes.append("denoise(extreme)")
 
     return pre, ", ".join(notes)
 
 
-def _build_linear_normalize_filter(stats: dict[str, Any]) -> tuple[str | None, bool, str | None]:
+def _measure_loudnorm_pass1(source: Path, ffmpeg: str) -> dict[str, str] | None:
+    """Measure exact EBU R128 parameters for linear 2-pass loudnorm."""
+    cmd = [
+        ffmpeg, "-hide_banner", "-nostdin", "-i", str(source),
+        "-af", "loudnorm=I=-14:TP=-1.2:LRA=11:print_format=json",
+        "-f", "null", "-",
+    ]
+    res = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+    if res.returncode:
+        return None
+    m = re.search(r"\{[^{}]*\"input_i\"[^{}]*\}", res.stderr or "", re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        keys = ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")
+        out: dict[str, str] = {}
+        for k in keys:
+            val = float(data[k])
+            if not math.isfinite(val):
+                return None
+            out[k] = str(data[k])
+        return out
+    except Exception:
+        return None
+
+
+def _build_linear_normalize_filter(
+    stats: dict[str, Any],
+    source: Path | None = None,
+    ffmpeg: str | None = None,
+) -> tuple[str | None, bool, str | None]:
     """Compute a dynamics-preserving linear gain filter targeting -14 LUFS."""
     lufs = float(stats["integrated_lufs"])
     tp = float(stats["true_peak_db"])
+
+    def _loudnorm_fallback() -> tuple[str, bool, str]:
+        if source is not None and ffmpeg:
+            m = _measure_loudnorm_pass1(source, ffmpeg)
+            if m is not None:
+                flt = (
+                    f"loudnorm=I=-14:TP=-1.2:LRA=11:"
+                    f"measured_I={m['input_i']}:measured_TP={m['input_tp']}:"
+                    f"measured_LRA={m['input_lra']}:measured_thresh={m['input_thresh']}:"
+                    f"offset={m['target_offset']}:linear=true"
+                )
+                return flt, False, "norm(2pass)"
+        return "loudnorm=I=-14:TP=-1.2:LRA=11", False, "norm(1pass)"
+
     if lufs <= -60.0 or tp <= -90.0:
-        return "loudnorm=I=-14:TP=-1:LRA=11", False, "norm(1pass)"
+        return _loudnorm_fallback()
 
     needed_gain = max(-12.0, min(12.0, -14.0 - lufs))
     projected_tp = tp + needed_gain
@@ -455,7 +615,7 @@ def _build_linear_normalize_filter(stats: dict[str, Any]) -> tuple[str | None, b
         return f"volume={needed_gain:+.2f}dB", False, f"lin_norm({needed_gain:+.1f}dB)"
     if projected_tp <= 2.5:
         return f"volume={needed_gain:+.2f}dB", True, f"lin_norm({needed_gain:+.1f}dB+lim)"
-    return "loudnorm=I=-14:TP=-1:LRA=11", False, "norm(loudnorm)"
+    return _loudnorm_fallback()
 
 
 def upsample_to_flac(
@@ -535,6 +695,8 @@ def upsample_to_flac(
     temp_ctx: tempfile.TemporaryDirectory[str] | None = None
     sr_wav_path: Path | None = None
     stem_paths: tuple[Path, Path] | None = None
+    stem_df3_used = False
+    demucs_paths: dict[str, Path] | None = None
 
     try:
         filters: list[str] = []
@@ -552,6 +714,7 @@ def upsample_to_flac(
             stats = analyze_signal(source, duration=duration_sec, channels=channels)
 
         if clean == "stem_pro":
+            import ai_df3
             import ai_stem
 
             if not ai_stem.is_available():
@@ -561,26 +724,61 @@ def upsample_to_flac(
             temp_ctx = tempfile.TemporaryDirectory(prefix="stem_pro_")
             v_wav = Path(temp_ctx.name) / "vocal.wav"
             i_wav = Path(temp_ctx.name) / "inst.wav"
+            use_df3_voc = ai_df3.is_available()
 
             def _on_stem_prog(pct: float, sp: str) -> None:
                 if progress_cb:
-                    progress_cb(pct * 0.75, sp)
+                    progress_cb(pct * (0.55 if use_df3_voc else 0.75), sp)
 
-            stem_paths = ai_stem.separate_stems(
+            v_out, i_out = ai_stem.separate_stems(
                 source,
                 v_wav,
                 i_wav,
                 cancel_event=cancel_event,
                 progress_cb=_on_stem_prog,
             )
-            notes_list.append("StemAI(KimVocal2)")
+            if use_df3_voc:
+                def _on_voc_df3(pct: float, sp: str) -> None:
+                    if progress_cb:
+                        progress_cb(55.0 + pct * 0.25, sp)
+
+                v_clean = ai_df3.run_df3(
+                    v_out,
+                    Path(temp_ctx.name) / "vocal_df3.wav",
+                    channels=2,
+                    cancel_event=cancel_event,
+                    progress_cb=_on_voc_df3,
+                )
+                stem_paths = (v_clean, i_out)
+                stem_df3_used = True
+                notes_list.append("StemAI(KimVocal2+DFNet3)")
+            else:
+                stem_paths = (v_out, i_out)
+                notes_list.append("StemAI(KimVocal2)")
+        elif clean == "stem_demucs":
+            import ai_stem
+
+            if not ai_stem.is_demucs_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/htdemucs_fp16weights.onnx để chạy tách 4 lớp Demucs v4."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="demucs4_")
+
+            def _on_dem_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
+
+            demucs_paths = ai_stem.separate_stems_demucs(
+                source,
+                Path(temp_ctx.name),
+                cancel_event=cancel_event,
+                progress_cb=_on_dem_prog,
+            )
+            notes_list.append("Demucs4(V/D/B/O)")
         elif clean == "restore_pro":
+            import ai_df3
             import ai_sr
 
-            if not ai_sr.is_available():
-                raise RuntimeError(
-                    "Thiếu onnxruntime hoặc models/flashsr.onnx để chạy Phục chế toàn diện."
-                )
             temp_ctx = tempfile.TemporaryDirectory(prefix="restore_pro_")
             sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
 
@@ -588,15 +786,35 @@ def upsample_to_flac(
                 if progress_cb:
                     progress_cb(pct * 0.75, sp)
 
-            _, sr_out_rate = ai_sr.run_neural_restore(
-                source,
-                sr_wav_path,
-                channels=channels,
-                use_gtcrn=True,
-                use_flashsr=True,
-                cancel_event=cancel_event,
-                progress_cb=_on_ai_prog,
-            )
+            if ai_df3.is_available():
+                ai_df3.run_df3(
+                    source,
+                    sr_wav_path,
+                    channels=channels,
+                    cancel_event=cancel_event,
+                    progress_cb=_on_ai_prog,
+                )
+                auto_neural_full = True
+                notes_list.append("RestorePro(DeepFilterNet3-48k+Dereverb+MonoBass)")
+            else:
+                if not ai_sr.is_available():
+                    raise RuntimeError(
+                        "Thiếu model DeepFilterNet3 (models/df3/) hoặc models/flashsr.onnx để chạy Phục chế toàn diện."
+                    )
+                ai_sr.run_neural_restore(
+                    source,
+                    sr_wav_path,
+                    channels=channels,
+                    use_gtcrn=True,
+                    use_flashsr=True,
+                    cancel_event=cancel_event,
+                    progress_cb=_on_ai_prog,
+                )
+                auto_neural_full = source_rate <= 24000
+                notes_list.append(
+                    f"RestorePro({'GTCRN+' if ai_sr.is_gtcrn_available() else ''}FlashSR+Dereverb+MonoBass)"
+                )
+
             filters.extend([
                 "silenceremove=start_periods=1:start_silence=0.15:start_threshold=-55dB:detection=peak",
                 "compand=attacks=0.01:decays=0.25:points=-80/-95|-42/-52|-28/-28|0/0",
@@ -605,10 +823,6 @@ def upsample_to_flac(
                 "treble=g=1.5:f=12000:t=q:w=0.7",
             ])
             use_mono_bass = channels == 2
-            notes_list.append(
-                f"RestorePro({'GTCRN+' if ai_sr.is_gtcrn_available() else ''}FlashSR+Dereverb+MonoBass)"
-            )
-            auto_neural_full = source_rate <= 24000
         elif clean == "ai_sr":
             import ai_sr
 
@@ -634,38 +848,68 @@ def upsample_to_flac(
             auto_neural_full = source_rate <= 24000
 
         if clean == "auto" and stats is not None:
-            auto_use_sr = duration_sec <= 300.0 and 0 < source_rate <= 22050
+            hf_cutoff = bool(stats.get("hf_cutoff"))
             auto_neural_used = False
 
-            if auto_use_sr:
-                import ai_sr
+            def _on_auto_ai(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
 
-                if ai_sr.is_available():
-                    temp_ctx = tempfile.TemporaryDirectory(prefix="autonr_")
-                    sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+            if stats.get("is_noisy_speech") and duration_sec <= 600.0:
+                import ai_df3
 
-                    def _on_auto_ai(pct: float, sp: str) -> None:
-                        if progress_cb:
-                            progress_cb(pct * 0.75, sp)
-
-                    ai_sr.run_neural_restore(
+                if ai_df3.is_available():
+                    temp_ctx = tempfile.TemporaryDirectory(prefix="autodf3_")
+                    sr_wav_path = Path(temp_ctx.name) / "df3_48k.wav"
+                    ai_df3.run_df3(
                         source,
                         sr_wav_path,
                         channels=channels,
-                        use_gtcrn=False,
-                        use_flashsr=True,
                         cancel_event=cancel_event,
                         progress_cb=_on_auto_ai,
                     )
-                    auto_neural_used = True
                     auto_neural_full = True
-                    notes_list.append("FlashSR(low-rate)")
+                    auto_neural_used = True
+                    notes_list.append("DFNet3(auto-speech)")
+
+            if not auto_neural_used:
+                auto_use_sr = (0 < source_rate <= 22050 and duration_sec <= 600.0) or (
+                    hf_cutoff and duration_sec <= 600.0
+                )
+                if auto_use_sr:
+                    import ai_sr
+
+                    if ai_sr.is_available():
+                        temp_ctx = tempfile.TemporaryDirectory(prefix="autonr_")
+                        sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+                        ai_sr.run_neural_restore(
+                            source,
+                            sr_wav_path,
+                            channels=channels,
+                            use_gtcrn=False,
+                            use_flashsr=True,
+                            cancel_event=cancel_event,
+                            progress_cb=_on_auto_ai,
+                        )
+                        auto_neural_full = source_rate <= 24000
+                        auto_neural_used = auto_neural_full
+                        notes_list.append("FlashSR(low-rate)" if auto_neural_full else "FlashSR(auto 13k+)")
+                    elif hf_cutoff:
+                        auto_air_polish = True
+                        notes_list.append("AirExt(16-21.5k)")
+                elif hf_cutoff:
+                    auto_air_polish = True
+                    notes_list.append("AirExt(16-21.5k)")
 
             auto_pre, auto_note = build_auto_filters(
                 stats, normalize=normalize, channels=channels, skip_denoise=auto_neural_used
             )
             filters.extend(auto_pre)
             notes_list.append(auto_note)
+            if channels == 2 and float(stats.get("phase_corr", 1.0)) < 0.35 and not stats.get("phase_inverted"):
+                use_mono_bass = True
+                stereo_width = 1.0
+                notes_list.append("MonoBass(<100Hz)")
         elif clean == "deep":
             filters.extend(["highpass=f=35:poles=2", "adeclick", "afftdn=nr=28:nf=-20:tn=1"])
             ai_flt = build_ai_denoise_filter(mix=1.0)
@@ -719,14 +963,14 @@ def upsample_to_flac(
             filters.append(CLEAN_PRESETS["master"])
             use_mono_bass = channels == 2
             notes_list.append("Studio(3Band+MonoBass)" if use_mono_bass else "Studio(3Band)")
-        elif clean not in {"off", "ai_sr", "restore_pro", "stem_pro"}:
+        elif clean not in {"off", "ai_sr", "restore_pro", "stem_pro", "stem_demucs"}:
             filters.append(CLEAN_PRESETS[clean])
 
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Đã hủy")
 
         if normalize and stats is not None:
-            norm_flt, norm_lim, norm_note = _build_linear_normalize_filter(stats)
+            norm_flt, norm_lim, norm_note = _build_linear_normalize_filter(stats, source=source, ffmpeg=ffmpeg)
             if norm_flt:
                 filters.append(norm_flt)
                 if norm_flt.startswith("loudnorm="):
@@ -760,12 +1004,8 @@ def upsample_to_flac(
 
         if clean == "enhance":
             filters.append(ENHANCE_POST_FILTER)
-        elif auto_air_polish:
-            filters.append(
-                "crystalizer=i=1.0:c=1,"
-                "aexciter=level_in=1:level_out=1:amount=0.4:drive=3.0:blend=0:freq=9000:ceil=20000"
-            )
 
+        air_split_idx = len(filters)
         if need_limiter:
             final_rate = (
                 target_rate
@@ -778,6 +1018,9 @@ def upsample_to_flac(
 
         if clean != "off":
             filters.append("asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.12:curve=cub")
+            if duration_sec > 1.0:
+                fade_out_st = max(0.2, duration_sec - 0.08)
+                filters.append(f"afade=t=out:st={fade_out_st:.3f}:d=0.08:curve=cub")
         elif normalize or do_resample:
             filters.append("asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025:curve=cub")
 
@@ -786,26 +1029,39 @@ def upsample_to_flac(
 
         cmd = [
             ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1",
+            "-threads", "0", "-filter_threads", str(min(4, os.cpu_count() or 1)),
             "-y" if overwrite else "-n",
             "-i", str(source),
         ]
         if stem_paths is not None:
             v_wav, i_wav = stem_paths
             cmd += ["-i", str(v_wav), "-i", str(i_wav)]
-            voc_chain = (
-                "highpass=f=85:poles=2,"
-                "adeclick,"
-                "afftdn=nr=24:nf=-24:tn=1,"
-                "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
-                "deesser=i=0.4:m=0.4:f=0.5:s=o,"
-                "equalizer=f=3200:t=q:w=1.2:g=1.2"
-            )
-            inst_chain = (
-                "highpass=f=28:poles=2,"
-                "adeclick,"
-                "equalizer=f=220:t=q:w=1.2:g=-1.5,"
-                "afftdn=nr=20:nf=-28:tn=1"
-            )
+            if stem_df3_used:
+                voc_chain = (
+                    "highpass=f=85:poles=2,"
+                    "afftdn=nr=10:nf=-38:tn=1,"
+                    "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                    "equalizer=f=3200:t=q:w=1.2:g=1.2"
+                )
+                inst_chain = (
+                    "aresample=48000,"
+                    "highpass=f=28:poles=2,"
+                    "equalizer=f=220:t=q:w=1.2:g=-1.5,"
+                    "afftdn=nr=20:nf=-28:tn=1"
+                )
+            else:
+                voc_chain = (
+                    "highpass=f=85:poles=2,"
+                    "afftdn=nr=24:nf=-24:tn=1,"
+                    "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
+                    "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                    "equalizer=f=3200:t=q:w=1.2:g=1.2"
+                )
+                inst_chain = (
+                    "highpass=f=28:poles=2,"
+                    "equalizer=f=220:t=q:w=1.2:g=-1.5,"
+                    "afftdn=nr=20:nf=-28:tn=1"
+                )
             post_chain = ",".join(filters) if filters else "anull"
             fc_stem = (
                 f"[1:a:0]{voc_chain}[voc_p];"
@@ -814,6 +1070,37 @@ def upsample_to_flac(
                 f"[stem_mix]{post_chain}[outa]"
             )
             cmd += ["-filter_complex", fc_stem, "-map", "[outa]"]
+        elif demucs_paths is not None:
+            cmd += [
+                "-i", str(demucs_paths["vocals"]),
+                "-i", str(demucs_paths["drums"]),
+                "-i", str(demucs_paths["bass"]),
+                "-i", str(demucs_paths["other"]),
+            ]
+            voc_chain = (
+                "highpass=f=85:poles=2,"
+                "afftdn=nr=22:nf=-25:tn=1,"
+                "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
+                "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                "equalizer=f=3200:t=q:w=1.2:g=1.2"
+            )
+            drm_chain = "highpass=f=30:poles=2,afftdn=nr=10:nf=-38:tn=1"
+            bas_chain = (
+                "highpass=f=28:poles=2,lowpass=f=300:poles=2,"
+                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
+                "equalizer=f=220:t=q:w=1.2:g=-1.5"
+            )
+            oth_chain = "highpass=f=80:poles=2,equalizer=f=240:t=q:w=1.2:g=-1.2,afftdn=nr=16:nf=-32:tn=1"
+            post_chain = ",".join(filters) if filters else "anull"
+            fc_dem = (
+                f"[1:a:0]{voc_chain}[voc_p];"
+                f"[2:a:0]{drm_chain}[drm_p];"
+                f"[3:a:0]{bas_chain}[bas_p];"
+                f"[4:a:0]{oth_chain}[oth_p];"
+                "[voc_p][drm_p][bas_p][oth_p]amix=inputs=4:normalize=0:duration=first[stem_mix];"
+                f"[stem_mix]{post_chain}[outa]"
+            )
+            cmd += ["-filter_complex", fc_dem, "-map", "[outa]"]
         elif sr_wav_path is not None:
             cmd += ["-i", str(sr_wav_path)]
             if auto_neural_full:
@@ -821,7 +1108,7 @@ def upsample_to_flac(
             else:
                 fc_base = (
                     "[0:a:0]aresample=48000,highpass=f=20:poles=2,"
-                    "adeclick,afftdn=nr=22:nf=-25:tn=1,lowpass=f=13000:poles=2[lo];"
+                    "afftdn=nr=22:nf=-25:tn=1,lowpass=f=13000:poles=2[lo];"
                     "[1:a:0]highpass=f=13000:poles=2,afftdn=nr=12:nf=-34:tn=1[hi];"
                     "[lo][hi]amix=inputs=2:normalize=0:duration=first[sr_out]"
                 )
@@ -831,9 +1118,9 @@ def upsample_to_flac(
                 fc_ms = (
                     f"{fc_base};"
                     f"[sr_out]{pre_chain}[pre];"
-                    "[pre]asplit=2[sub][top];"
-                    "[sub]lowpass=f=120:poles=2,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
-                    f"[top]highpass=f=120:poles=2,stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
+                    "[pre]acrossover=split=120:order=4th[sub][top];"
+                    "[sub]pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
+                    f"[top]stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
                     "[subm][topw]amix=inputs=2:normalize=0:duration=first[ms];"
                     f"[ms]{post_chain}[outa]"
                 )
@@ -842,17 +1129,50 @@ def upsample_to_flac(
                 post_chain = ",".join(filters) if filters else "anull"
                 cmd += ["-filter_complex", f"{fc_base};[sr_out]{post_chain}[outa]", "-map", "[outa]"]
         elif use_mono_bass:
+            mb_freq = 100 if clean == "auto" else 120
             pre_chain = ",".join(filters[:pre_count]) if pre_count else "anull"
-            post_chain = ",".join(filters[pre_count:]) if len(filters) > pre_count else "anull"
-            fc_ms = (
-                f"[0:a:0]{pre_chain}[pre];"
-                "[pre]asplit=2[sub][top];"
-                "[sub]lowpass=f=120:poles=2,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
-                f"[top]highpass=f=120:poles=2,stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
-                "[subm][topw]amix=inputs=2:normalize=0:duration=first[ms];"
-                f"[ms]{post_chain}[outa]"
-            )
+            if auto_air_polish and air_split_idx > pre_count:
+                post_before_air = ",".join(filters[pre_count:air_split_idx]) if air_split_idx > pre_count else "anull"
+                post_after_air = ",".join(filters[air_split_idx:]) if len(filters) > air_split_idx else "anull"
+                air_branch = (
+                    "asplit=2[dry][src_air];"
+                    "[src_air]highpass=f=7500:poles=2,lowpass=f=15500:poles=2,"
+                    "aexciter=level_in=1:level_out=1:amount=4.0:drive=8.0:blend=0:freq=7500:ceil=20000:listen=1,"
+                    "highpass=f=16300:poles=2,highpass=f=16300:poles=2,volume=-5.5dB[air];"
+                    "[dry][air]amix=inputs=2:normalize=0:duration=first"
+                )
+                fc_ms = (
+                    f"[0:a:0]{pre_chain}[pre];"
+                    f"[pre]acrossover=split={mb_freq}:order=4th[sub][top];"
+                    "[sub]pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
+                    f"[top]stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
+                    "[subm][topw]amix=inputs=2:normalize=0:duration=first[ms];"
+                    f"[ms]{post_before_air},{air_branch}[aired];"
+                    f"[aired]{post_after_air}[outa]"
+                )
+            else:
+                post_chain = ",".join(filters[pre_count:]) if len(filters) > pre_count else "anull"
+                fc_ms = (
+                    f"[0:a:0]{pre_chain}[pre];"
+                    f"[pre]acrossover=split={mb_freq}:order=4th[sub][top];"
+                    "[sub]pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
+                    f"[top]stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
+                    "[subm][topw]amix=inputs=2:normalize=0:duration=first[ms];"
+                    f"[ms]{post_chain}[outa]"
+                )
             cmd += ["-filter_complex", fc_ms, "-map", "[outa]"]
+        elif auto_air_polish:
+            pre_air = ",".join(filters[:air_split_idx]) if air_split_idx else "anull"
+            post_air = ",".join(filters[air_split_idx:]) if len(filters) > air_split_idx else "anull"
+            fc_air = (
+                f"[0:a:0]{pre_air},asplit=2[dry][src_air];"
+                "[src_air]highpass=f=7500:poles=2,lowpass=f=15500:poles=2,"
+                "aexciter=level_in=1:level_out=1:amount=4.0:drive=8.0:blend=0:freq=7500:ceil=20000:listen=1,"
+                "highpass=f=16300:poles=2,highpass=f=16300:poles=2,volume=-5.5dB[air];"
+                "[dry][air]amix=inputs=2:normalize=0:duration=first[aired];"
+                f"[aired]{post_air}[outa]"
+            )
+            cmd += ["-filter_complex", fc_air, "-map", "[outa]"]
         else:
             cmd += ["-map", "0:a:0"]
             if filters:
@@ -865,13 +1185,44 @@ def upsample_to_flac(
             cmd += ["-vn"]
         if do_resample:
             cmd += ["-ar", str(target_rate)]
+        elif demucs_paths is not None:
+            cmd += [
+                "-i", str(demucs_paths["vocals"]),
+                "-i", str(demucs_paths["drums"]),
+                "-i", str(demucs_paths["bass"]),
+                "-i", str(demucs_paths["other"]),
+            ]
+            voc_chain = (
+                "highpass=f=85:poles=2,"
+                "afftdn=nr=22:nf=-25:tn=1,"
+                "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
+                "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                "equalizer=f=3200:t=q:w=1.2:g=1.2"
+            )
+            drm_chain = "highpass=f=30:poles=2,afftdn=nr=10:nf=-38:tn=1"
+            bas_chain = (
+                "highpass=f=28:poles=2,lowpass=f=300:poles=2,"
+                "pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1,"
+                "equalizer=f=220:t=q:w=1.2:g=-1.5"
+            )
+            oth_chain = "highpass=f=80:poles=2,equalizer=f=240:t=q:w=1.2:g=-1.2,afftdn=nr=16:nf=-32:tn=1"
+            post_chain = ",".join(filters) if filters else "anull"
+            fc_dem = (
+                f"[1:a:0]{voc_chain}[voc_p];"
+                f"[2:a:0]{drm_chain}[drm_p];"
+                f"[3:a:0]{bas_chain}[bas_p];"
+                f"[4:a:0]{oth_chain}[oth_p];"
+                "[voc_p][drm_p][bas_p][oth_p]amix=inputs=4:normalize=0:duration=first[stem_mix];"
+                f"[stem_mix]{post_chain}[outa]"
+            )
+            cmd += ["-filter_complex", fc_dem, "-map", "[outa]"]
         elif sr_wav_path is not None:
             cmd += ["-ar", "48000"]
 
         if output_format == "flac16":
-            cmd += ["-c:a", "flac", "-compression_level", "5", "-sample_fmt", "s16"]
+            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s16"]
         elif output_format == "flac24":
-            cmd += ["-c:a", "flac", "-compression_level", "5", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif output_format == "m4a":
             cmd += ["-c:a", "aac", "-b:a", "256k"]
         elif output_format == "opus":

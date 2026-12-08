@@ -26,8 +26,9 @@ if errorlevel 1 (
 )
 echo [3/3] Kiem tra thu muc models...
 if not exist "%~dp0models\Kim_Vocal_2.onnx" (
-    echo [LUU Y] Chua thay model AI trong thu muc models\.
-    echo Hay tai file models.zip o muc GitHub Releases va giai nen vao thu muc models\.
+    echo [LOI] Thieu thu muc models\.
+    pause
+    exit /b 1
 ) else (
     echo Models AI OK.
 )

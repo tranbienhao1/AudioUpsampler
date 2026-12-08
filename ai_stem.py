@@ -16,6 +16,9 @@ except ImportError:  # pragma: no cover - optional runtime
     ort = None  # type: ignore[assignment]
 
 STEM_MODEL_PATH = Path(__file__).with_name("models") / "Kim_Vocal_2.onnx"
+DEMUCS_MODEL_PATH = Path(__file__).with_name("models") / "htdemucs_fp16weights.onnx"
+_DEMUCS_SOURCES = ("drums", "bass", "other", "vocals")
+_DEMUCS_SAMPLES = int(7.8 * 44100)  # 343,980 samples
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 _N_FFT = 7680
@@ -31,6 +34,11 @@ _OVERLAP_SAMPLES = _CHUNK_SAMPLES - _STEP_SAMPLES
 def is_available() -> bool:
     """Return True if numpy, onnxruntime, and models/Kim_Vocal_2.onnx are present."""
     return np is not None and ort is not None and STEM_MODEL_PATH.is_file()
+
+
+def is_demucs_available() -> bool:
+    """Return True if numpy, onnxruntime, and models/htdemucs_fp16weights.onnx are present."""
+    return np is not None and ort is not None and DEMUCS_MODEL_PATH.is_file()
 
 
 def _get_providers() -> list[str]:
@@ -126,8 +134,8 @@ def _stft_stereo(wav_chunk: Any, win: Any) -> Any:
     return np.stack(planes, axis=0)[np.newaxis, ...]
 
 
-def _istft_stereo(spec_4ch: Any, win: Any, out_len: int) -> Any:
-    """Reconstruct (out_len, 2) stereo PCM from (1, 4, dim_f, dim_t) tensor."""
+def _istft_stereo(spec_4ch: Any, win: Any, out_len: int, batch_idx: int = 0) -> Any:
+    """Reconstruct (out_len, 2) stereo PCM from (B, 4, dim_f, dim_t) tensor."""
     pad_half = _N_FFT // 2
     full_bins = _N_FFT // 2 + 1
     total_padded = _CHUNK_SAMPLES + _N_FFT
@@ -135,8 +143,8 @@ def _istft_stereo(spec_4ch: Any, win: Any, out_len: int) -> Any:
     out_lr = np.zeros((out_len, 2), dtype=np.float32)
 
     for ch in range(2):
-        real = spec_4ch[0, ch * 2]
-        imag = spec_4ch[0, ch * 2 + 1]
+        real = spec_4ch[batch_idx, ch * 2]
+        imag = spec_4ch[batch_idx, ch * 2 + 1]
         full_spec = np.zeros((_DIM_T, full_bins), dtype=np.complex64)
         full_spec[:, :_DIM_F] = (real + 1j * imag).T
         time_frames = np.fft.irfft(full_spec, n=_N_FFT, axis=1).astype(np.float32) * win
@@ -179,6 +187,45 @@ def separate_stems(
     total_chunks = max(1, (max(0, total_samples - _CHUNK_SAMPLES) + _STEP_SAMPLES - 1) // _STEP_SAMPLES + 1)
     pos = 0
     chunk_idx = 0
+    batch_size = 2
+    pending: list[tuple[int, int, int, Any]] = []
+
+    def _flush_batch() -> None:
+        nonlocal chunk_idx, batch_size
+        if not pending:
+            return
+        if len(pending) > 1 and batch_size > 1:
+            try:
+                batch_in = np.concatenate([item[3] for item in pending], axis=0)
+                batch_out = sess.run([out_name], {in_name: batch_in})[0]
+            except Exception:
+                batch_size = 1
+                batch_out = None
+        else:
+            batch_out = None
+
+        for idx, (c_pos, c_end, c_len, spec_single) in enumerate(pending):
+            if batch_out is not None:
+                pred = _istft_stereo(batch_out, win, c_len, batch_idx=idx) * _COMPENSATE
+            else:
+                spec_out = sess.run([out_name], {in_name: spec_single})[0]
+                pred = _istft_stereo(spec_out, win, c_len, batch_idx=0) * _COMPENSATE
+
+            if c_pos == 0:
+                vocal_out[c_pos:c_end] = pred
+            else:
+                ov = min(_OVERLAP_SAMPLES, c_len)
+                vocal_out[c_pos : c_pos + ov] = (
+                    vocal_out[c_pos : c_pos + ov] * fade_out[:ov] + pred[:ov] * fade_in[:ov]
+                )
+                if c_len > ov:
+                    vocal_out[c_pos + ov : c_end] = pred[ov:c_len]
+
+            chunk_idx += 1
+            if progress_cb:
+                progress_cb(min(99.9, (chunk_idx / total_chunks) * 100.0), "StemAI")
+        pending.clear()
+
     while pos < total_samples:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Đã hủy")
@@ -189,20 +236,10 @@ def separate_stems(
             seg = np.pad(seg, ((0, _CHUNK_SAMPLES - seg_len), (0, 0)))
 
         spec_in = _stft_stereo(seg, win)
-        spec_out = sess.run([out_name], {in_name: spec_in})[0]
-        pred = _istft_stereo(spec_out, win, seg_len) * _COMPENSATE
+        pending.append((pos, end, seg_len, spec_in))
+        if len(pending) >= batch_size or end >= total_samples:
+            _flush_batch()
 
-        if pos == 0:
-            vocal_out[pos:end] = pred
-        else:
-            ov = min(_OVERLAP_SAMPLES, seg_len)
-            vocal_out[pos : pos + ov] = vocal_out[pos : pos + ov] * fade_out[:ov] + pred[:ov] * fade_in[:ov]
-            if seg_len > ov:
-                vocal_out[pos + ov : end] = pred[ov:seg_len]
-
-        chunk_idx += 1
-        if progress_cb:
-            progress_cb(min(99.9, (chunk_idx / total_chunks) * 100.0), "StemAI")
         if end >= total_samples:
             break
         pos += _STEP_SAMPLES
@@ -210,3 +247,80 @@ def separate_stems(
     vocal_out = np.clip(vocal_out, -1.0, 1.0)
     inst_out = np.clip(mix - vocal_out, -1.0, 1.0)
     return _encode_44k_wav(vocal_out, vocal_wav), _encode_44k_wav(inst_out, inst_wav)
+
+
+@lru_cache(maxsize=1)
+def _get_demucs_session() -> Any:
+    if not is_demucs_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/htdemucs_fp16weights.onnx để chạy tách 4 lớp Demucs v4."
+        )
+    opts = ort.SessionOptions()
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
+    opts.inter_op_num_threads = 1
+    return ort.InferenceSession(
+        str(DEMUCS_MODEL_PATH),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+
+
+def _make_demucs_window(n: int, overlap: int) -> Any:
+    w = np.ones(n, dtype=np.float32)
+    fade = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
+    w[:overlap] = fade
+    w[-overlap:] = fade[::-1]
+    return w
+
+
+def separate_stems_demucs(
+    source: Path,
+    out_dir: Path,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> dict[str, Path]:
+    """Separate source audio into 44.1 kHz stereo drums, bass, other, and vocals WAV files."""
+    if not is_demucs_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/htdemucs_fp16weights.onnx để chạy tách 4 lớp Demucs v4."
+        )
+    mix_lr = _decode_44k_stereo(source)
+    mix = mix_lr.T  # (2, samples)
+    total = mix.shape[1]
+    sess = _get_demucs_session()
+    in_name = sess.get_inputs()[0].name
+    out_name = sess.get_outputs()[0].name
+
+    overlap = _DEMUCS_SAMPLES // 4
+    stride = _DEMUCS_SAMPLES - overlap
+    n_chunks = max(1, (total + stride - 1) // stride)
+    window = _make_demucs_window(_DEMUCS_SAMPLES, overlap)
+
+    out = np.zeros((len(_DEMUCS_SOURCES), 2, total), dtype=np.float32)
+    weight = np.zeros(total, dtype=np.float32)
+
+    for i in range(n_chunks):
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Đã hủy")
+        start = i * stride
+        end = min(start + _DEMUCS_SAMPLES, total)
+        chunk = mix[:, start:end]
+        clen = end - start
+        if clen < _DEMUCS_SAMPLES:
+            chunk = np.pad(chunk, ((0, 0), (0, _DEMUCS_SAMPLES - clen)), mode="constant")
+        x = chunk[np.newaxis, ...].astype(np.float32, copy=False)
+        stems = sess.run([out_name], {in_name: x})[0][0]  # (4, 2, N)
+        w = window[:clen]
+        out[:, :, start:end] += stems[:, :, :clen] * w
+        weight[start:end] += w
+        if progress_cb:
+            progress_cb(min(99.9, ((i + 1) / n_chunks) * 100.0), "Demucs4")
+
+    out /= np.maximum(weight, 1e-8)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    for idx, name in enumerate(_DEMUCS_SOURCES):
+        stem_lr = np.clip(out[idx].T, -1.0, 1.0)
+        paths[name] = _encode_44k_wav(stem_lr, out_dir / f"{name}.wav")
+    return paths

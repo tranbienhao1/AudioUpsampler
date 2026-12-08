@@ -7,9 +7,10 @@ build/
 release/
 temp_*/
 
-# Large AI models (distributed via GitHub Releases models.zip)
+# Large AI models (distributed via GitHub Releases / ZIP)
 models/*.onnx
 models/*.rnnn
+models/df3/*.onnx
 
 # Sample/output audio files
 *.mp3

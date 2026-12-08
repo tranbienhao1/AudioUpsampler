@@ -85,7 +85,11 @@ def _get_gtcrn_session() -> Any:
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = min(4, os.cpu_count() or 1)
     opts.inter_op_num_threads = 1
-    return _create_session(GTCRN_MODEL_PATH, opts)
+    return ort.InferenceSession(
+        str(GTCRN_MODEL_PATH),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
 
 
 def _decode_16k_f32(source: Path, channels: int, pre_clean: bool = True) -> Any:
@@ -140,7 +144,7 @@ def _denoise_channel_gtcrn(
 ) -> Any:
     """Run streaming 512-pt STFT GTCRN speech/audio denoising on one 16 kHz channel."""
     sess = _get_gtcrn_session()
-    win = np.sqrt(np.hanning(_GTCRN_NFFT).astype(np.float32))
+    win = np.sqrt(np.hanning(_GTCRN_NFFT + 1)[:-1].astype(np.float32))
     orig_len = len(mono_16k)
     padded = np.pad(mono_16k.astype(np.float32, copy=False), (_GTCRN_HOP, _GTCRN_NFFT))
     num_frames = (len(padded) - _GTCRN_NFFT) // _GTCRN_HOP + 1
