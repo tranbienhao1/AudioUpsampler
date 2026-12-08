@@ -73,6 +73,7 @@ CLEAN_PRESETS: dict[str, str] = {
     "ai": "",
     "deep": "",
     "ai_novasr": "",
+    "ai_apbwe": "",
     "ai_sr": "",
     "dj": (
         "highpass=f=28:poles=2,afftdn=nr=14:nf=-30:tn=1,"
@@ -108,6 +109,7 @@ CLEAN_LABEL_TO_KEY: dict[str, str] = {
     "Khử nhiễu AI (RNNoise)": "ai",
     "Khử nhiễu cực mạnh (AI + FFT 3 tầng)": "deep",
     "Tái tạo AI Siêu tốc 48k (NovaSR)": "ai_novasr",
+    "Tái tạo Chi tiết Pha+Biên độ (AP-BWE 48k)": "ai_apbwe",
     "Tái tạo AI Super-Res (FlashSR)": "ai_sr",
     "DJ / Live Set (Bass Mono + EQ sạch)": "dj",
     "Studio Multiband 3 dải (Trầm/Trung/Cao)": "master",
@@ -120,7 +122,7 @@ CLEAN_LABEL_TO_KEY: dict[str, str] = {
 
 CLEAN_DESCRIPTIONS: dict[str, str] = {
     "off": "Chỉ upsample thuần túy bằng bộ lọc độ chính xác cao, không can thiệp tín hiệu.",
-    "auto": "Thông minh & Nhạc tính tự động: tự sửa lỗi, tái tạo cao tần NovaSR và thêm độ ấm analog + không gian phòng thu theo từng lớp nhạc (Stem AI).",
+    "auto": "Thông minh & Nhạc tính tự động: tự sửa lỗi, tái tạo chi tiết AP-BWE (<=15p) / NovaSR (DJ set) + tăng độ nét vi chi tiết, độ ấm analog & không gian phòng thu.",
     "master_ai": "Chế độ AI mạnh nhất: Tách kép (Kim2+VocFT) -> Khử vang & DFNet3 48k cho Vocal -> MonoBass Beat -> Tái tạo 23kHz bằng NovaSR.",
     "stem_hq": "Tách Vocal/Beat bằng 2 mô hình AI song song (Kim_Vocal_2 + Voc_FT), khử vang nhẹ + lọc DeepFilterNet3 48kHz trên Vocal, giữ nguyên Beat sạch.",
     "stem_pro": "Dùng AI Kim_Vocal_2 tách riêng Vocal (lọc FFT mạnh + Gate + De-Esser) & Beat (cắt đục 220Hz + FFT) rồi trộn lại.",
@@ -130,6 +132,7 @@ CLEAN_DESCRIPTIONS: dict[str, str] = {
     "ai": "Khử nhiễu 2 tầng: FFT (-26 dB) + mạng nơ-ron RNNoise (mix 0.95) + limiter.",
     "deep": "Khử nhiễu 3 tầng cực mạnh (FFT nr=28 + AI RNNoise 1.0 + FFT nr=14) giảm tới ~40 dB nhiễu.",
     "ai_novasr": "Dùng AI NovaSR (ONNX DirectML ~10x realtime) tái tạo dải 15-23 kHz mượt tự nhiên, phù hợp cả bài lẻ lẫn DJ set dài.",
+    "ai_apbwe": "Dùng AI AP-BWE (113 MB, dự đoán cả Pha + Biên độ ở 48 kHz) tái tạo vi chi tiết dải cao 15-22 kHz sắc nét, tách bạch.",
     "ai_sr": "Làm sạch nhiễu nền rồi dùng FlashSR (ONNX) tái tạo dải tần cao bị cắt do nén.",
     "dj": "Cắt sub < 28 Hz, gom Bass < 120 Hz về Mono chắc gọn, giảm đục/chói gắt, mở dải sáng.",
     "master": "Nén đa băng tần 3 dải (Trầm/Trung/Cao) độc lập + Bass Mono < 120 Hz & mở rộng stereo.",
@@ -400,13 +403,16 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
         ]
 
     cmd += ["-i", str(source), "-filter_complex", filter_complex, *maps, "-f", "null", "-"]
-    res = subprocess.run(
-        cmd,
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        creationflags=_SUBPROCESS_FLAGS,
-    )
-    if res.returncode:
-        raise RuntimeError(res.stderr.strip() or "FFmpeg astats/ebur128 phân tích thất bại")
+    with ThreadPoolExecutor(max_workers=2) as ana_ex:
+        noise_fut = ana_ex.submit(_estimate_noise_profile, source, duration, channels)
+        res = subprocess.run(
+            cmd,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if res.returncode:
+            raise RuntimeError(res.stderr.strip() or "FFmpeg astats/ebur128 phân tích thất bại")
+        noise_hi_db, noise_flatness, side_mid_db, speech_dyn_db, b14_db, b17_db = noise_fut.result()
 
     log = res.stderr or ""
     blocks = _split_astats_blocks(log)
@@ -440,9 +446,6 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
 
     rms_l, rms_r = _extract_lr_rms(main_blk)
     lr_diff = (rms_l - rms_r) if (rms_l is not None and rms_r is not None) else 0.0
-    noise_hi_db, noise_flatness, side_mid_db, speech_dyn_db, b14_db, b17_db = _estimate_noise_profile(
-        source, duration, channels
-    )
     cliff_db = b14_db - b17_db
     hf_cutoff = (
         (b14_db > -88.0 and cliff_db >= 18.0)
@@ -667,7 +670,12 @@ def _build_linear_normalize_filter(
     return _loudnorm_fallback()
 
 
-def _compute_novasr_match_db(source: Path, sr_wav: Path, duration_sec: float = 0.0) -> float:
+def _compute_novasr_match_db(
+    source: Path,
+    sr_wav: Path,
+    duration_sec: float = 0.0,
+    target_drop_db: float = 3.5,
+) -> float:
     """Measure 14-15.2 kHz source level vs 16.2-17.6 kHz NovaSR level to level-match smoothly."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -686,8 +694,11 @@ def _compute_novasr_match_db(source: Path, sr_wav: Path, duration_sec: float = 0
             raw = subprocess.run(cmd, capture_output=True, creationflags=_SUBPROCESS_FLAGS).stdout
             return np.frombuffer(raw, dtype=np.float32)
 
-        a_src = _read_48k_mono(source)
-        a_nv = _read_48k_mono(sr_wav)
+        with ThreadPoolExecutor(max_workers=2) as rd_ex:
+            f_src = rd_ex.submit(_read_48k_mono, source)
+            f_nv = rd_ex.submit(_read_48k_mono, sr_wav)
+            a_src = f_src.result()
+            a_nv = f_nv.result()
         n = min(len(a_src), len(a_nv))
         if n < 4096:
             return 0.0
@@ -707,7 +718,7 @@ def _compute_novasr_match_db(source: Path, sr_wav: Path, duration_sec: float = 0
         nv_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(mag_nv[m_nv] ** 2))), 1e-12))
         if src_db < -95.0 or nv_db < -95.0:
             return 0.0
-        return max(-6.0, min(10.0, (src_db - 3.5) - nv_db))
+        return max(-6.0, min(14.0, (src_db - target_drop_db) - nv_db))
     except Exception:
         return 0.0
 
@@ -718,6 +729,14 @@ def _build_novasr_hi_chain(nv_gain_db: float) -> str:
         "equalizer=f=16000:t=q:w=800:g=-30:r=f64,"
         "firequalizer=gain_entry='entry(0,-90);entry(15100,-90);entry(15900,0);entry(22500,-2);entry(23800,-18)':delay=0.02,"
         f"volume={nv_gain_db:+.2f}dB"
+    )
+
+
+def _build_apbwe_hi_chain(gain_db: float) -> str:
+    """Linear-phase FIR crossover chain for AP-BWE 48 kHz amplitude-phase extension."""
+    return (
+        "firequalizer=gain_entry='entry(0,-90);entry(15400,-90);entry(16150,0);entry(21000,-1.5);entry(22800,-6);entry(23800,-18)':delay=0.02,"
+        f"volume={gain_db:+.2f}dB"
     )
 
 
@@ -760,6 +779,7 @@ def get_ai_runtime_summary() -> str:
         (models_dir / "htdemucs_fp16weights.onnx").is_file(),
         (models_dir / "df3" / "enc.onnx").is_file(),
         (models_dir / "novasr.onnx").is_file(),
+        (models_dir / "apbwe.onnx").is_file(),
         (models_dir / "flashsr.onnx").is_file(),
         (models_dir / "gtcrn.onnx").is_file(),
     ])
@@ -771,7 +791,7 @@ def get_ai_runtime_summary() -> str:
         accel = "DirectML GPU + CPU" if "DmlExecutionProvider" in provs else "CPU"
     except Exception:
         accel = "FFmpeg DSP"
-    return f"AI Engine: {accel} ({threads} luồng tối ưu) | {ready_count}/8 mô hình ONNX sẵn sàng"
+    return f"AI Engine: {accel} ({threads} luồng tối ưu) | {ready_count}/9 mô hình ONNX sẵn sàng"
 
 
 def upsample_to_flac(
@@ -872,6 +892,7 @@ def upsample_to_flac(
         auto_neural_full = False
         auto_air_polish = False
         sr_use_fir_crossover = False
+        sr_is_apbwe = False
         auto_musical_stem = False
         auto_musical_stream = False
         musical_cfg: dict[str, Any] | None = None
@@ -1237,6 +1258,31 @@ def upsample_to_flac(
             auto_neural_full = source_rate <= 24000
             sr_use_fir_crossover = source_rate > 24000
             notes_list.append("NovaSR(AI 15k+)" if source_rate > 24000 else "NovaSR(AI full)")
+        elif clean == "ai_apbwe":
+            import ai_sr
+
+            if not ai_sr.is_apbwe_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/apbwe.onnx để chạy Tái tạo Chi tiết (AP-BWE)."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="apbwe_")
+            sr_wav_path = Path(temp_ctx.name) / "apbwe_48k.wav"
+
+            def _on_ai_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
+
+            ai_sr.run_apbwe(
+                source,
+                sr_wav_path,
+                channels=channels,
+                cancel_event=cancel_event,
+                progress_cb=_on_ai_prog,
+            )
+            sr_is_apbwe = True
+            auto_neural_full = source_rate <= 24000
+            sr_use_fir_crossover = source_rate > 24000
+            notes_list.append("APBWE(AI 15k+)" if source_rate > 24000 else "APBWE(AI full)")
         elif clean == "ai_sr":
             import ai_sr
 
@@ -1268,6 +1314,7 @@ def upsample_to_flac(
             auto_neural_used = False
 
             import ai_musical
+            import ai_sr
             import ai_stem
 
             musical_cfg = ai_musical.compute_musical_profile(
@@ -1277,6 +1324,13 @@ def upsample_to_flac(
                 has_stem_ai=ai_stem.is_available(),
             )
             want_stem_musical = bool(musical_cfg.get("enabled") and musical_cfg.get("use_stems"))
+            need_apbwe_auto = (
+                not stats.get("is_noisy_speech")
+                and (0 < source_rate <= 22050 or hf_cutoff)
+                and duration_sec <= 900.0
+                and ai_sr.is_apbwe_available()
+            )
+            apbwe_pcm: Any = None
 
             def _on_auto_ai(pct: float, sp: str) -> None:
                 if progress_cb:
@@ -1295,15 +1349,26 @@ def upsample_to_flac(
                     if progress_cb:
                         progress_cb(pct * 0.45, sp)
 
-                v_out, i_out = ai_stem.separate_stems(
-                    source,
-                    v_wav,
-                    i_wav,
-                    shifts=ai_shifts,
-                    cancel_event=cancel_event,
-                    progress_cb=_on_auto_stem,
+                apbwe_dec_ex = ThreadPoolExecutor(max_workers=1) if need_apbwe_auto else None
+                apbwe_dec_fut = (
+                    apbwe_dec_ex.submit(ai_sr._decode_apbwe_48k_f32, source, channels)
+                    if apbwe_dec_ex is not None
+                    else None
                 )
-                ai_stem.release_mdx_session()
+                try:
+                    v_out, i_out = ai_stem.separate_stems(
+                        source,
+                        v_wav,
+                        i_wav,
+                        shifts=ai_shifts,
+                        cancel_event=cancel_event,
+                        progress_cb=_on_auto_stem,
+                    )
+                finally:
+                    if apbwe_dec_ex is not None:
+                        apbwe_dec_ex.shutdown(wait=True)
+                if apbwe_dec_fut is not None:
+                    apbwe_pcm = apbwe_dec_fut.result()
                 stem_paths = (v_out, i_out)
                 auto_musical_stem = True
 
@@ -1326,9 +1391,24 @@ def upsample_to_flac(
                     notes_list.append("DFNet3(auto-speech)")
 
             if not auto_neural_used:
-                import ai_sr
-
-                if (0 < source_rate <= 22050 or hf_cutoff) and duration_sec <= 7200.0 and ai_sr.is_novasr_available():
+                if need_apbwe_auto:
+                    if temp_ctx is None:
+                        temp_ctx = tempfile.TemporaryDirectory(prefix="autoapbwe_")
+                    sr_wav_path = Path(temp_ctx.name) / "apbwe_48k.wav"
+                    ai_sr.run_apbwe(
+                        source,
+                        sr_wav_path,
+                        channels=channels,
+                        cancel_event=cancel_event,
+                        progress_cb=_on_auto_ai,
+                        pcm_override=apbwe_pcm,
+                    )
+                    sr_is_apbwe = True
+                    auto_neural_full = source_rate <= 24000
+                    auto_neural_used = auto_neural_full
+                    sr_use_fir_crossover = not auto_neural_full
+                    notes_list.append("APBWE(low-rate)" if auto_neural_full else "APBWE(auto 15k+)")
+                elif (0 < source_rate <= 22050 or hf_cutoff) and duration_sec <= 7200.0 and ai_sr.is_novasr_available():
                     if temp_ctx is None:
                         temp_ctx = tempfile.TemporaryDirectory(prefix="autonova_")
                     sr_wav_path = Path(temp_ctx.name) / "nova_48k.wav"
@@ -1459,7 +1539,7 @@ def upsample_to_flac(
             filters.append(CLEAN_PRESETS["master"])
             use_mono_bass = channels == 2
             notes_list.append("Studio(3Band+MonoBass)" if use_mono_bass else "Studio(3Band)")
-        elif clean not in {"off", "ai_novasr", "ai_sr", "restore_pro", "master_ai", "stem_hq", "stem_pro", "stem_demucs", "dereverb"}:
+        elif clean not in {"off", "ai_novasr", "ai_apbwe", "ai_sr", "restore_pro", "master_ai", "stem_hq", "stem_pro", "stem_demucs", "dereverb"}:
             filters.append(CLEAN_PRESETS[clean])
 
         if cancel_event and cancel_event.is_set():
@@ -1525,7 +1605,7 @@ def upsample_to_flac(
 
         cmd = [
             ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1",
-            "-threads", "0", "-filter_threads", str(min(4, os.cpu_count() or 1)),
+            "-threads", "0", "-filter_threads", str(max(4, (os.cpu_count() or 4) - 1)),
             "-y" if overwrite else "-n",
             "-i", str(source),
         ]
@@ -1539,7 +1619,12 @@ def upsample_to_flac(
             voc_pre_parts = ["aresample=48000", "highpass=f=85:poles=2"]
             if float(musical_cfg.get("warmth_db", 0.0)) > 0.0:
                 voc_pre_parts.append(f"equalizer=f=180:t=q:w=1.0:g={float(musical_cfg['warmth_db']):.2f}")
-            voc_pre_parts.append("asoftclip=type=tanh:threshold=0.78")
+            voc_pre_parts.extend([
+                "equalizer=f=3600:t=q:w=1.4:g=0.8",
+                "equalizer=f=9500:t=q:w=0.9:g=0.6",
+                "deesser=i=0.22:m=0.35:f=0.5:s=o",
+                "asoftclip=type=tanh:threshold=0.78",
+            ])
             voc_pre_chain = ",".join(voc_pre_parts)
 
             voc_ir_graph = _build_parallel_ir_stage(
@@ -1549,11 +1634,12 @@ def upsample_to_flac(
                 "inst_pre", ir_r_idx, 240, 7000, float(musical_cfg["inst_wet"]), "inst_sp"
             )
             slev = float(musical_cfg.get("stereo_slev", 1.0))
-            if channels == 2 and (use_mono_bass or slev > 1.0):
+            clarity_top = ",crystalizer=i=0.55:c=1" if musical_cfg.get("use_clarity") else ""
+            if channels == 2 and (use_mono_bass or slev > 1.0 or clarity_top):
                 inst_tail_graph = (
                     "[inst_sp]acrossover=split=120:order=4th[i_sub][i_top];"
                     "[i_sub]pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[i_subm];"
-                    f"[i_top]stereotools=mlev=1:slev={slev:.2f}[i_topw];"
+                    f"[i_top]stereotools=mlev=1:slev={slev:.2f}{clarity_top}[i_topw];"
                     "[i_subm][i_topw]amix=inputs=2:normalize=0:duration=first[inst_p]"
                 )
             else:
@@ -1566,8 +1652,13 @@ def upsample_to_flac(
             if stem_air_wav is not None:
                 cmd += ["-i", str(stem_air_wav)]
                 air_idx = next_in
-                nv_gain_db = _compute_novasr_match_db(source, stem_air_wav, duration_sec=duration_sec)
-                hi_chain = _build_novasr_hi_chain(nv_gain_db)
+                nv_gain_db = _compute_novasr_match_db(
+                    source,
+                    stem_air_wav,
+                    duration_sec=duration_sec,
+                    target_drop_db=-0.5 if sr_is_apbwe else 3.5,
+                )
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
                 fc_stem = (
                     f"[1:a:0]{voc_pre_chain}[voc_pre];"
                     f"{voc_ir_graph};"
@@ -1703,16 +1794,26 @@ def upsample_to_flac(
                 fc_base = "[1:a:0]highpass=f=20:poles=2[sr_out]"
             elif sr_use_fir_crossover and stem_air_wav is not None:
                 cmd += ["-i", str(stem_air_wav)]
-                nv_gain_db = _compute_novasr_match_db(sr_wav_path, stem_air_wav, duration_sec=duration_sec)
-                hi_chain = _build_novasr_hi_chain(nv_gain_db)
+                nv_gain_db = _compute_novasr_match_db(
+                    sr_wav_path,
+                    stem_air_wav,
+                    duration_sec=duration_sec,
+                    target_drop_db=1.5 if sr_is_apbwe else 3.5,
+                )
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
                 fc_base = (
                     "[1:a:0]highpass=f=20:poles=2[lo];"
                     f"[2:a:0]{hi_chain}[hi];"
                     "[lo][hi]amix=inputs=2:normalize=0:duration=first[sr_out]"
                 )
             elif sr_use_fir_crossover:
-                nv_gain_db = _compute_novasr_match_db(source, sr_wav_path, duration_sec=duration_sec)
-                hi_chain = _build_novasr_hi_chain(nv_gain_db)
+                nv_gain_db = _compute_novasr_match_db(
+                    source,
+                    sr_wav_path,
+                    duration_sec=duration_sec,
+                    target_drop_db=1.5 if sr_is_apbwe else 3.5,
+                )
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
                 fc_base = (
                     "[0:a:0]aresample=48000,highpass=f=20:poles=2[lo];"
                     f"[1:a:0]{hi_chain}[hi];"
@@ -2035,7 +2136,7 @@ def _export_stem_files(
 
 def _batch_max_workers(clean: str) -> int:
     """Limit concurrent workers to 1 for heavy AI/GPU modes to avoid contention."""
-    if clean in {"master_ai", "stem_hq", "stem_pro", "stem_demucs", "restore_pro", "ai_novasr", "ai_sr", "dereverb"}:
+    if clean in {"auto", "master_ai", "stem_hq", "stem_pro", "stem_demucs", "restore_pro", "ai_novasr", "ai_apbwe", "ai_sr", "dereverb"}:
         return 1
     return min(4, os.cpu_count() or 1)
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import gc
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -95,6 +97,19 @@ def _create_session(model_path: Path, opts: Any) -> Any:
         raise
 
 
+def _release_other_ai_sessions() -> None:
+    """Release cached sessions from ai_df3 / ai_sr to free VRAM when under pressure."""
+    for mod_name in ("ai_df3", "ai_sr"):
+        mod = sys.modules.get(mod_name)
+        rel = getattr(mod, "release_sessions", None) if mod is not None else None
+        if callable(rel):
+            try:
+                rel()
+            except Exception:
+                pass
+    gc.collect()
+
+
 def release_mdx_session() -> None:
     """Release any resident MDX DirectML session to free VRAM for other AI models."""
     global _ACTIVE_MDX_PATH, _ACTIVE_MDX_SESS
@@ -103,14 +118,7 @@ def release_mdx_session() -> None:
             _ACTIVE_MDX_SESS = None
             _ACTIVE_MDX_PATH = None
             gc.collect()
-        for mod_name in ("ai_df3", "ai_sr"):
-            mod = sys.modules.get(mod_name)
-            rel = getattr(mod, "release_sessions", None) if mod is not None else None
-            if callable(rel):
-                try:
-                    rel()
-                except Exception:
-                    pass
+        _release_other_ai_sessions()
 
 
 def _get_mdx_session(model_path: Path, missing_msg: str) -> Any:
@@ -125,18 +133,14 @@ def _get_mdx_session(model_path: Path, missing_msg: str) -> Any:
             _ACTIVE_MDX_SESS = None
             _ACTIVE_MDX_PATH = None
             gc.collect()
-        for mod_name in ("ai_df3", "ai_sr"):
-            mod = sys.modules.get(mod_name)
-            rel = getattr(mod, "release_sessions", None) if mod is not None else None
-            if callable(rel):
-                try:
-                    rel()
-                except Exception:
-                    pass
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = _CPU_THREADS
         opts.inter_op_num_threads = 1
-        _ACTIVE_MDX_SESS = _create_session(model_path, opts)
+        try:
+            _ACTIVE_MDX_SESS = _create_session(model_path, opts)
+        except Exception:
+            _release_other_ai_sessions()
+            _ACTIVE_MDX_SESS = _create_session(model_path, opts)
         _ACTIVE_MDX_PATH = model_path
         return _ACTIVE_MDX_SESS
 
@@ -176,16 +180,39 @@ def _decode_44k_stereo(source: Path) -> Any:
 
 
 def _encode_44k_wav(audio: Any, dest_wav: Path) -> Path:
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.ascontiguousarray(audio, dtype="<f4")
+    nbytes = int(arr.nbytes)
+    ch = int(arr.shape[1])
+    if nbytes <= 3_500_000_000:
+        sr = 44100
+        hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + nbytes, b"WAVE", b"fmt ", 16, 3, ch, sr, sr * ch * 4, ch * 4, 32, b"data", nbytes
+        )
+        raw = memoryview(arr).cast("B")
+        try:
+            with open(dest_wav, "wb") as f:
+                f.write(hdr)
+                step = 16 * 1024 * 1024
+                for off in range(0, nbytes, step):
+                    f.write(raw[off : off + step])
+        except Exception:
+            dest_wav.unlink(missing_ok=True)
+            raise
+        if not dest_wav.is_file() or dest_wav.stat().st_size < 44 + nbytes:
+            dest_wav.unlink(missing_ok=True)
+            raise RuntimeError("Ghi WAV float32 stem thất bại")
+        return dest_wav
+
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg trong PATH.")
-    dest_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
         "-f", "f32le", "-ar", "44100", "-ac", "2", "-i", "pipe:0",
         "-c:a", "pcm_s24le", "-rf64", "auto", str(dest_wav),
     ]
-    arr = np.ascontiguousarray(audio, dtype=np.float32)
     min_bytes = max(1024, len(arr) * 2 * 2)
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
@@ -225,6 +252,19 @@ def _stft_stereo(wav_chunk: Any, win: Any, n_fft: int, dim_f: int, dim_t: int) -
     return np.stack(planes, axis=0)[np.newaxis, ...]
 
 
+@lru_cache(maxsize=8)
+def _mdx_ola_norm(n_fft: int, dim_t: int) -> Any:
+    """Precomputed squared-Hann OLA normalization envelope for MDX iSTFT."""
+    win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    win_sq = win * win
+    total_padded = (dim_t - 1) * _HOP + n_fft
+    norm = np.zeros(total_padded, dtype=np.float32)
+    for i in range(dim_t):
+        st = i * _HOP
+        norm[st : st + n_fft] += win_sq
+    return np.where(norm > 1e-8, norm, 1.0).astype(np.float32)
+
+
 def _istft_stereo(
     spec_4ch: Any,
     win: Any,
@@ -239,7 +279,7 @@ def _istft_stereo(
     full_bins = n_fft // 2 + 1
     chunk_samples = (dim_t - 1) * _HOP
     total_padded = chunk_samples + n_fft
-    win_sq = win * win
+    norm = _mdx_ola_norm(n_fft, dim_t)
     out_lr = np.zeros((out_len, 2), dtype=np.float32)
 
     for ch in range(2):
@@ -250,13 +290,10 @@ def _istft_stereo(
         time_frames = np.fft.irfft(full_spec, n=n_fft, axis=1).astype(np.float32) * win
 
         buf = np.zeros(total_padded, dtype=np.float32)
-        norm = np.zeros(total_padded, dtype=np.float32)
         for i in range(dim_t):
             st = i * _HOP
             buf[st : st + n_fft] += time_frames[i]
-            norm[st : st + n_fft] += win_sq
-        valid = norm > 1e-8
-        buf[valid] /= norm[valid]
+        buf /= norm
         out_lr[:, ch] = buf[pad_half : pad_half + out_len]
     return out_lr
 
@@ -292,8 +329,40 @@ def _run_mdx_chunks(
     batch_size = 1 if using_dml else 2
     pending: list[tuple[int, int, int, Any]] = []
 
+    def _run_single(spec_single: Any) -> Any:
+        try:
+            with _DML_LOCK:
+                return sess.run([out_name], {in_name: spec_single})[0]
+        except Exception:
+            _release_other_ai_sessions()
+            with _DML_LOCK:
+                return sess.run([out_name], {in_name: spec_single})[0]
+
+    def _prepare_stft(c_pos: int) -> tuple[int, int, int, Any]:
+        c_end = min(total_samples, c_pos + chunk_samples)
+        seg = mix[c_pos:c_end]
+        c_len = len(seg)
+        if c_len < chunk_samples:
+            seg = np.pad(seg, ((0, chunk_samples - c_len), (0, 0)))
+        return c_pos, c_end, c_len, _stft_stereo(seg, win, n_fft, dim_f, dim_t)
+
+    def _accumulate(c_pos: int, c_end: int, c_len: int, pred: Any) -> None:
+        nonlocal chunk_idx
+        if c_pos == 0:
+            pred_out[c_pos:c_end] = pred
+        else:
+            ov = min(overlap_samples, c_len)
+            pred_out[c_pos : c_pos + ov] = (
+                pred_out[c_pos : c_pos + ov] * fade_out[:ov] + pred[:ov] * fade_in[:ov]
+            )
+            if c_len > ov:
+                pred_out[c_pos + ov : c_end] = pred[ov:c_len]
+        chunk_idx += 1
+        if progress_cb:
+            progress_cb(min(99.9, (chunk_idx / total_chunks) * 100.0), label)
+
     def _flush_batch() -> None:
-        nonlocal chunk_idx, batch_size
+        nonlocal batch_size
         if not pending:
             return
         if len(pending) > 1 and batch_size > 1:
@@ -311,36 +380,68 @@ def _run_mdx_chunks(
             if batch_out is not None:
                 pred = _istft_stereo(batch_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=idx) * compensate
             else:
-                with _DML_LOCK:
-                    spec_out = sess.run([out_name], {in_name: spec_single})[0]
+                spec_out = _run_single(spec_single)
                 pred = _istft_stereo(spec_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=0) * compensate
-
-            if c_pos == 0:
-                pred_out[c_pos:c_end] = pred
-            else:
-                ov = min(overlap_samples, c_len)
-                pred_out[c_pos : c_pos + ov] = (
-                    pred_out[c_pos : c_pos + ov] * fade_out[:ov] + pred[:ov] * fade_in[:ov]
-                )
-                if c_len > ov:
-                    pred_out[c_pos + ov : c_end] = pred[ov:c_len]
-
-            chunk_idx += 1
-            if progress_cb:
-                progress_cb(min(99.9, (chunk_idx / total_chunks) * 100.0), label)
+            _accumulate(c_pos, c_end, c_len, pred)
         pending.clear()
+
+    if batch_size == 1 and total_chunks > 1:
+        starts = list(range(0, max(1, total_samples - chunk_samples + 1), step_samples))
+        if not starts or (starts[-1] + chunk_samples < total_samples):
+            last_start = starts[-1] + step_samples if starts else 0
+            if last_start < total_samples:
+                starts.append(last_start)
+
+        out_bufs = [
+            np.empty((1, 4, dim_f, dim_t), dtype=np.float32),
+            np.empty((1, 4, dim_f, dim_t), dtype=np.float32),
+        ]
+        io = sess.io_binding()
+        use_iobind = True
+
+        def _run_into_buf(spec_single: Any, buf: Any) -> Any:
+            nonlocal use_iobind
+            if use_iobind:
+                try:
+                    io.bind_cpu_input(in_name, spec_single)
+                    io.bind_output(out_name, "cpu", 0, np.float32, buf.shape, buf.ctypes.data)
+                    with _DML_LOCK:
+                        sess.run_with_iobinding(io)
+                    return buf
+                except Exception:
+                    use_iobind = False
+            return _run_single(spec_single)
+
+        def _post_chunk(spec_out: Any, c_pos: int, c_end: int, c_len: int) -> None:
+            pred = _istft_stereo(spec_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=0) * compensate
+            _accumulate(c_pos, c_end, c_len, pred)
+
+        slot_futs: list[Any] = [None, None]
+        with ThreadPoolExecutor(max_workers=1) as stft_ex, ThreadPoolExecutor(max_workers=1) as post_ex:
+            next_fut = stft_ex.submit(_prepare_stft, starts[0])
+            for idx, _ in enumerate(starts):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Đã hủy")
+                c_pos, c_end, c_len, spec_in = next_fut.result()
+                if idx + 1 < len(starts):
+                    next_fut = stft_ex.submit(_prepare_stft, starts[idx + 1])
+
+                slot = idx & 1
+                if slot_futs[slot] is not None:
+                    slot_futs[slot].result()
+                spec_out = _run_into_buf(spec_in, out_bufs[slot])
+                slot_futs[slot] = post_ex.submit(_post_chunk, spec_out, c_pos, c_end, c_len)
+
+            for fut in slot_futs:
+                if fut is not None:
+                    fut.result()
+        return pred_out
 
     while pos < total_samples:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Đã hủy")
-        end = min(total_samples, pos + chunk_samples)
-        seg = mix[pos:end]
-        seg_len = len(seg)
-        if seg_len < chunk_samples:
-            seg = np.pad(seg, ((0, chunk_samples - seg_len), (0, 0)))
-
-        spec_in = _stft_stereo(seg, win, n_fft, dim_f, dim_t)
-        pending.append((pos, end, seg_len, spec_in))
+        c_pos, end, seg_len, spec_in = _prepare_stft(pos)
+        pending.append((c_pos, end, seg_len, spec_in))
         if len(pending) >= batch_size or end >= total_samples:
             _flush_batch()
 
@@ -425,7 +526,10 @@ def separate_stems(
     )
     vocal_out = np.clip(pred, -1.0, 1.0)
     inst_out = np.clip(mix - vocal_out, -1.0, 1.0)
-    return _encode_44k_wav(vocal_out, vocal_wav), _encode_44k_wav(inst_out, inst_wav)
+    with ThreadPoolExecutor(max_workers=2) as io_ex:
+        fv = io_ex.submit(_encode_44k_wav, vocal_out, vocal_wav)
+        fi = io_ex.submit(_encode_44k_wav, inst_out, inst_wav)
+        return fv.result(), fi.result()
 
 
 def separate_stems_ensemble(
@@ -483,7 +587,10 @@ def separate_stems_ensemble(
         vocal_out = np.clip(pred_kim, -1.0, 1.0)
 
     inst_out = np.clip(mix - vocal_out, -1.0, 1.0)
-    return _encode_44k_wav(vocal_out, vocal_wav), _encode_44k_wav(inst_out, inst_wav)
+    with ThreadPoolExecutor(max_workers=2) as io_ex:
+        fv = io_ex.submit(_encode_44k_wav, vocal_out, vocal_wav)
+        fi = io_ex.submit(_encode_44k_wav, inst_out, inst_wav)
+        return fv.result(), fi.result()
 
 
 def _get_dereverb_session() -> Any:

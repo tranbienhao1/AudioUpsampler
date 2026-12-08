@@ -159,6 +159,7 @@ def compute_musical_profile(
 
     warmth_db = 0.7 if (r_md > -65.0 and r_lo < r_md + 1.5) else 0.0
     use_glue = plr_db >= 9.0
+    use_clarity = plr_db < 13.0
     use_stems = bool(has_stem_ai and duration_sec <= 900.0)
 
     return {
@@ -170,4 +171,5 @@ def compute_musical_profile(
         "stereo_slev": stereo_slev,
         "warmth_db": warmth_db,
         "use_glue": use_glue,
+        "use_clarity": use_clarity,
     }

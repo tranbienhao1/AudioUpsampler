@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import shutil
+import struct
 import subprocess
 import threading
 from functools import lru_cache
@@ -321,16 +322,37 @@ def _decode_48k_f32(source: Path, channels: int) -> Any:
 
 
 def _encode_48k_wav(audio_lr: Any, dest_wav: Path, channels: int) -> Path:
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    arr = np.ascontiguousarray(audio_lr, dtype="<f4")
+    nbytes = int(arr.nbytes)
+    if nbytes <= 3_500_000_000:
+        hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + nbytes, b"WAVE", b"fmt ", 16, 3, channels, SR, SR * channels * 4, channels * 4, 32, b"data", nbytes
+        )
+        raw = memoryview(arr).cast("B")
+        try:
+            with open(dest_wav, "wb") as f:
+                f.write(hdr)
+                step = 16 * 1024 * 1024
+                for off in range(0, nbytes, step):
+                    f.write(raw[off : off + step])
+        except Exception:
+            dest_wav.unlink(missing_ok=True)
+            raise
+        if not dest_wav.is_file() or dest_wav.stat().st_size < 44 + nbytes:
+            dest_wav.unlink(missing_ok=True)
+            raise RuntimeError("Ghi WAV float32 DFNet3 thất bại")
+        return dest_wav
+
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("Không tìm thấy FFmpeg.")
-    dest_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "f32le", "-ar", str(SR), "-ac", str(channels), "-i", "pipe:0",
         "-c:a", "pcm_f32le", "-rf64", "auto", str(dest_wav),
     ]
-    arr = np.ascontiguousarray(audio_lr, dtype=np.float32)
     min_bytes = max(1024, len(arr) * channels * 2)
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS

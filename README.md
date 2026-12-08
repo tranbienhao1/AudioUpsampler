@@ -2,9 +2,10 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.3.0)
+## Tính năng chính (v1.4.0)
 
-- **Tự động Nhạc tính & Độ ấm Analog (`auto` + `ai_musical.py`)**: Tự động phân tích độ rộng stereo (`side_mid_db`), độ động (`PLR`) và thời lượng để áp **Stem-Aware Analog Warmth & Studio Plate/Room IR** cho bài lẻ `<= 15 phút` và **Streaming Room IR + Analog Warmth** cho DJ set dài `> 15 phút`, kết hợp tái tạo cao tần `NovaSR` lên tới `22+ kHz` hoàn toàn tự động.
+- **`AP-BWE 48 kHz` (`ai_apbwe` & tự động trong `auto` cho bài `<= 15 phút`)**: Tái tạo đồng thời Pha + Biên độ (`15.4–22+ kHz`) mượt không bậc thềm, kết hợp tăng chi tiết vi mô theo lớp (`Stem-Aware Micro-Detail`), độ ấm analog & không gian phòng thu (`Plate/Room IR`, `ai_musical.py`), và **Streaming Room IR + `NovaSR`** cho DJ set dài `> 15 phút`.
+- **Tối ưu tốc độ đa tầng (`v1.4.0`)**: Pipeline bất đồng bộ 3 tầng (`STFT` nền + `DirectML IOBinding` + `iSTFT` nền), ghi WAV trung gian `32-bit float` trực tiếp không suy hao, giữ warm cache DirectML giữa các bài, phân tích tín hiệu song song và tối ưu `-filter_threads`.
 
 - **AI Master Toàn Diện (`master_ai`) & Tách AI Kép Ensemble (`stem_hq`)**: Kết hợp song song `Kim_Vocal_2` + `UVR-MDX-NET-Voc_FT`, khử vang nhẹ (`Reverb_HQ_By_FoxJoy`), lọc sạch Vocal bằng `DeepFilterNet3 48 kHz`, gom `MonoBass < 120 Hz` cho Beat, và tái tạo dải cao `15.5–23 kHz` bằng `NovaSR`.
 - **AI Siêu phân giải Siêu tốc `NovaSR` (`ai_novasr` & tự động trong `auto`)**: Tốc độ ~`10x realtime` trên GPU DirectML cho cả bài lẻ lẫn DJ set dài trên 1 tiếng, ghép dải `15–23 kHz` bằng lọc FIR tuyến tính pha + 64-bit EQ cắt kim sóng mang `16 kHz` và ghi WAV streaming không giới hạn dung lượng.
@@ -16,7 +17,7 @@ Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Ste
 
 ## Cài đặt (3 bước)
 
-1. Tải bản đóng gói sẵn **`AudioUpsampler_Share.zip`** (gọn nhẹ, kèm `NovaSR` + `FlashSR` + `KimVocal2` + `DFNet3`) hoặc **`AudioUpsampler_Pro_Full.zip`** (đầy đủ 8 mô hình AI, kèm thêm `UVR-MDX-NET-Voc_FT`, `Reverb_HQ_By_FoxJoy`, `HTDemucs v4`) tại mục **[Releases](https://github.com/tranbienhao1/AudioUpsampler/releases)** và giải nén vào một thư mục bất kỳ.
+1. Tải bản đóng gói sẵn **`AudioUpsampler_Share.zip`** (gọn nhẹ, kèm `NovaSR` + `FlashSR` + `KimVocal2` + `DFNet3`) hoặc **`AudioUpsampler_Pro_Full.zip`** (đầy đủ 9 mô hình AI, kèm thêm `AP-BWE 48 kHz`, `UVR-MDX-NET-Voc_FT`, `Reverb_HQ_By_FoxJoy`, `HTDemucs v4`) tại mục **[Releases](https://github.com/tranbienhao1/AudioUpsampler/releases)** và giải nén vào một thư mục bất kỳ.
 2. Nhấp đúp `setup.bat` (1 lần duy nhất) để cài `numpy`, `onnxruntime-directml` và kiểm tra/cài `FFmpeg` qua `winget` (yêu cầu máy đã có Python 3.10+).
 3. Nhấp đúp `upsample.bat` để mở giao diện (hoặc chạy bằng dòng lệnh bên dưới).
 
@@ -24,6 +25,7 @@ Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Ste
 
 ```bat
 upsample.bat "C:\Music\song.mp3" --clean auto
+upsample.bat "C:\Music\song.mp3" --clean ai_apbwe --format flac24
 upsample.bat "C:\Music\song.mp3" --clean master_ai --export-stems --format flac24
 upsample.bat "C:\Music\vocal_song.mp3" --clean stem_hq --ai-shifts 2 --export-stems --format flac24
 upsample.bat "C:\Music\dj_set.mp3" --clean ai_novasr --format flac24

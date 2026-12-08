@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import gc
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import sys
 import threading
 from typing import Any, Callable
 
@@ -18,6 +21,7 @@ except ImportError:  # pragma: no cover - optional runtime
 
 FLASHSR_MODEL_PATH = Path(__file__).with_name("models") / "flashsr.onnx"
 NOVASR_MODEL_PATH = Path(__file__).with_name("models") / "novasr.onnx"
+APBWE_MODEL_PATH = Path(__file__).with_name("models") / "apbwe.onnx"
 GTCRN_MODEL_PATH = Path(__file__).with_name("models") / "gtcrn.onnx"
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
@@ -41,6 +45,11 @@ def is_available() -> bool:
 def is_novasr_available() -> bool:
     """Return True if onnxruntime, numpy, and models/novasr.onnx are ready."""
     return np is not None and ort is not None and NOVASR_MODEL_PATH.is_file()
+
+
+def is_apbwe_available() -> bool:
+    """Return True if onnxruntime, numpy, and models/apbwe.onnx are ready."""
+    return np is not None and ort is not None and APBWE_MODEL_PATH.is_file()
 
 
 def is_gtcrn_available() -> bool:
@@ -97,11 +106,24 @@ def _get_novasr_session() -> Any:
     return _create_session(NOVASR_MODEL_PATH, opts)
 
 
+@lru_cache(maxsize=1)
+def _get_apbwe_session() -> Any:
+    if not is_apbwe_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/apbwe.onnx để chạy Tái tạo Chi tiết (AP-BWE)."
+        )
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = _CPU_THREADS
+    opts.inter_op_num_threads = 1
+    return _create_session(APBWE_MODEL_PATH, opts)
+
+
 def release_sessions() -> None:
-    """Release cached FlashSR/NovaSR DirectML sessions to free VRAM for other AI models."""
+    """Release cached FlashSR/NovaSR/AP-BWE DirectML sessions to free VRAM for other AI models."""
     with _DML_LOCK:
         _get_session.cache_clear()
         _get_novasr_session.cache_clear()
+        _get_apbwe_session.cache_clear()
         gc.collect()
 
 
@@ -412,6 +434,103 @@ def _infer_novasr_channel(
     return np.clip(out, -1.0, 1.0)
 
 
+class _StreamingWavWriter:
+    """Stream float32 chunks to 32-bit float RIFF WAV (fast) or FFmpeg RF64 (>3.5 GB)."""
+
+    def __init__(
+        self,
+        dest_wav: Path,
+        sample_rate: int,
+        channels: int,
+        expected_frames: int,
+    ) -> None:
+        self.dest_wav = dest_wav
+        self.sample_rate = int(sample_rate)
+        self.channels = int(channels)
+        self.expected_frames = int(expected_frames)
+        self._use_direct = (self.expected_frames * self.channels * 4) <= 3_500_000_000
+        self._fh: Any = None
+        self._proc: Any = None
+        self._data_bytes = 0
+
+    def __enter__(self) -> _StreamingWavWriter:
+        self.dest_wav.parent.mkdir(parents=True, exist_ok=True)
+        if self._use_direct:
+            hdr = struct.pack(
+                "<4sI4s4sIHHIIHH4sI",
+                b"RIFF", 36, b"WAVE", b"fmt ", 16, 3,
+                self.channels, self.sample_rate, self.sample_rate * self.channels * 4,
+                self.channels * 4, 32, b"data", 0,
+            )
+            self._fh = open(self.dest_wav, "wb")
+            self._fh.write(hdr)
+            return self
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("Không tìm thấy FFmpeg trong PATH.")
+        cmd = [
+            ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
+            "-f", "f32le", "-ar", str(self.sample_rate), "-ac", str(self.channels), "-i", "pipe:0",
+            "-c:a", "pcm_s24le", "-rf64", "auto", str(self.dest_wav),
+        ]
+        self._proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
+        )
+        return self
+
+    def write(self, arr: Any) -> None:
+        if not len(arr):
+            return
+        raw = np.ascontiguousarray(np.clip(arr, -1.0, 1.0), dtype="<f4").tobytes()
+        if self._use_direct:
+            self._fh.write(raw)
+            self._data_bytes += len(raw)
+        else:
+            assert self._proc.stdin is not None
+            self._proc.stdin.write(raw)
+
+    def finalize(self, min_bytes: int, err_label: str) -> Path:
+        if self._use_direct:
+            assert self._fh is not None
+            self._fh.seek(4)
+            self._fh.write(struct.pack("<I", 36 + self._data_bytes))
+            self._fh.seek(40)
+            self._fh.write(struct.pack("<I", self._data_bytes))
+            self._fh.close()
+            self._fh = None
+            if not self.dest_wav.is_file() or self.dest_wav.stat().st_size < max(44, min_bytes):
+                self.dest_wav.unlink(missing_ok=True)
+                raise RuntimeError(f"Ghi WAV {err_label} thất bại hoặc tệp bị rỗng")
+            return self.dest_wav
+
+        assert self._proc is not None and self._proc.stdin is not None
+        self._proc.stdin.close()
+        err_bytes = self._proc.stderr.read() if self._proc.stderr is not None else b""
+        self._proc.wait()
+        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
+        if self._proc.returncode or not self.dest_wav.is_file() or self.dest_wav.stat().st_size < min_bytes:
+            self.dest_wav.unlink(missing_ok=True)
+            raise RuntimeError(err_msg or f"FFmpeg ghi WAV {err_label} thất bại hoặc tệp bị rỗng")
+        return self.dest_wav
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if exc_type is not None:
+            if self._fh is not None:
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
+                self._fh = None
+            if self._proc is not None:
+                try:
+                    self._proc.kill()
+                    self._proc.wait()
+                except Exception:
+                    pass
+                self._proc = None
+            self.dest_wav.unlink(missing_ok=True)
+
+
 def run_novasr(
     source: Path,
     dest_wav: Path,
@@ -442,22 +561,10 @@ def run_novasr(
     fade_out = 1.0 - fade_in
     total_chunks = max(1, (max(0, total_in - _CHUNK_IN) + _STEP_IN - 1) // _STEP_IN + 1)
 
-    dest_wav.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error",
-        "-f", "f32le", "-ar", "48000", "-ac", str(ch), "-i", "pipe:0",
-        "-c:a", "pcm_s24le", "-rf64", "auto", str(dest_wav),
-    ]
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS
-    )
-
     prev_tail: Any = None
     done_chunks = 0
     pos = 0
-    err_msg = ""
-    try:
-        assert proc.stdin is not None
+    with _StreamingWavWriter(dest_wav, 48000, ch, total_in * _RATIO) as writer:
         while pos < total_in:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Đã hủy")
@@ -512,9 +619,7 @@ def run_novasr(
                     to_write = np.concatenate([blended, rest[:-overlap_out]], axis=0)
                     prev_tail = rest[-overlap_out:].copy()
 
-            if len(to_write):
-                proc.stdin.write(np.ascontiguousarray(np.clip(to_write, -1.0, 1.0), dtype=np.float32).tobytes())
-
+            writer.write(to_write)
             done_chunks += 1
             if progress_cb:
                 progress_cb(min(99.9, (done_chunks / total_chunks) * 100.0), "NovaSR")
@@ -522,21 +627,7 @@ def run_novasr(
                 break
             pos += _STEP_IN
 
-        proc.stdin.close()
-        err_bytes = proc.stderr.read() if proc.stderr is not None else b""
-        proc.wait()
-        err_msg = err_bytes.decode("utf-8", errors="replace").strip()
-    except Exception:
-        proc.kill()
-        proc.wait()
-        dest_wav.unlink(missing_ok=True)
-        raise
-
-    min_bytes = max(1024, total_in * _RATIO * ch * 2)
-    if proc.returncode or not dest_wav.is_file() or dest_wav.stat().st_size < min_bytes:
-        dest_wav.unlink(missing_ok=True)
-        raise RuntimeError(err_msg or "FFmpeg ghi WAV NovaSR thất bại hoặc tệp bị rỗng")
-    return dest_wav
+        return writer.finalize(max(1024, total_in * _RATIO * ch * 2), "NovaSR")
 
 
 def run_flashsr(
@@ -557,3 +648,236 @@ def run_flashsr(
         progress_cb=progress_cb,
     )
     return out_path
+
+
+_APBWE_NFFT = 1024
+_APBWE_HOP = 80
+_APBWE_WIN = 320
+_APBWE_CHUNK = 192000    # 4.0s at 48 kHz
+_APBWE_OVERLAP = 12000   # 0.25s overlap at 48 kHz
+_APBWE_STEP = _APBWE_CHUNK - _APBWE_OVERLAP
+
+
+@lru_cache(maxsize=2)
+def _apbwe_padded_hann(win_length: int = _APBWE_WIN, n_fft: int = _APBWE_NFFT) -> Any:
+    """Periodic Hann window centered inside n_fft matching torch.stft."""
+    n = np.arange(win_length, dtype=np.float32)
+    win = (0.5 * (1.0 - np.cos(2.0 * np.pi * n / float(win_length)))).astype(np.float32)
+    if win_length == n_fft:
+        return win
+    out = np.zeros(n_fft, dtype=np.float32)
+    pad_left = (n_fft - win_length) // 2
+    out[pad_left : pad_left + win_length] = win
+    return out
+
+
+def _apbwe_stft(audio: Any) -> Any:
+    """Torch-faithful STFT [513, frames] with center reflect padding."""
+    x = np.asarray(audio, dtype=np.float32)
+    win = _apbwe_padded_hann()
+    x = np.pad(x, (_APBWE_NFFT // 2, _APBWE_NFFT // 2), mode="reflect")
+    n_frames = 1 + (len(x) - _APBWE_NFFT) // _APBWE_HOP
+    frames = np.lib.stride_tricks.as_strided(
+        x,
+        shape=(n_frames, _APBWE_NFFT),
+        strides=(x.strides[0] * _APBWE_HOP, x.strides[0]),
+    )
+    return np.fft.rfft(frames * win, n=_APBWE_NFFT, axis=1).T.astype(np.complex64)
+
+
+@lru_cache(maxsize=8)
+def _apbwe_ola_norm(n_frames: int) -> Any:
+    """Precomputed squared-Hann OLA normalization envelope for AP-BWE iSTFT."""
+    win = _apbwe_padded_hann()
+    w2 = win * win
+    out_len = _APBWE_NFFT + _APBWE_HOP * (n_frames - 1)
+    win_sq = np.zeros(out_len, dtype=np.float32)
+    for i in range(n_frames):
+        s = i * _APBWE_HOP
+        win_sq[s : s + _APBWE_NFFT] += w2
+    return np.where(win_sq > 1e-11, win_sq, 1.0).astype(np.float32)
+
+
+def _apbwe_istft(spec: Any, length: int) -> Any:
+    """Torch-faithful iSTFT with cached squared-window OLA normalization."""
+    win = _apbwe_padded_hann()
+    n_frames = spec.shape[1]
+    frames = np.fft.irfft(spec.T, n=_APBWE_NFFT, axis=1).astype(np.float32) * win
+    out_len = _APBWE_NFFT + _APBWE_HOP * (n_frames - 1)
+    ola = np.zeros(out_len, dtype=np.float32)
+    for i in range(n_frames):
+        s = i * _APBWE_HOP
+        ola[s : s + _APBWE_NFFT] += frames[i]
+    ola /= _apbwe_ola_norm(n_frames)
+    ola = ola[_APBWE_NFFT // 2 : len(ola) - _APBWE_NFFT // 2]
+    if len(ola) > length:
+        ola = ola[:length]
+    elif len(ola) < length:
+        ola = np.pad(ola, (0, length - len(ola)))
+    return ola
+
+
+def _decode_apbwe_48k_f32(source: Path, channels: int) -> Any:
+    """Decode audio via 12 kHz bandlimit -> 48 kHz interpolation expected by AP-BWE."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Không tìm thấy FFmpeg trong PATH.")
+    ch = max(1, min(2, int(channels or 2)))
+    cmd = [
+        ffmpeg, "-hide_banner", "-nostdin", "-v", "error",
+        "-i", str(source),
+        "-map", "0:a:0", "-vn",
+        "-af", "aresample=12000,aresample=48000",
+        "-ac", str(ch), "-f", "f32le", "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
+    if res.returncode:
+        raise RuntimeError(res.stderr.decode("utf-8", errors="replace").strip() or "Decode AP-BWE thất bại")
+    pcm = np.frombuffer(res.stdout, dtype=np.float32)
+    frames = len(pcm) // ch
+    if frames <= 0:
+        raise RuntimeError("Không đọc được dữ liệu âm thanh đầu vào cho AP-BWE.")
+    return pcm[: frames * ch].reshape(frames, ch).copy()
+
+
+def run_apbwe(
+    source: Path,
+    dest_wav: Path,
+    channels: int = 2,
+    cancel_event: threading.Event | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+    pcm_override: Any = None,
+) -> Path:
+    """Stream AP-BWE ONNX amplitude-phase bandwidth extension -> 48 kHz WAV."""
+    if not is_apbwe_available():
+        raise RuntimeError(
+            "Thiếu onnxruntime hoặc models/apbwe.onnx để chạy Tái tạo Chi tiết (AP-BWE)."
+        )
+
+    ch = max(1, min(2, int(channels or 2)))
+    pcm = pcm_override if pcm_override is not None else _decode_apbwe_48k_f32(source, ch)
+    total_in = len(pcm)
+
+    sess = _get_apbwe_session()
+    in_names = [i.name for i in sess.get_inputs()]
+    out_names = [o.name for o in sess.get_outputs()]
+    cpu_sess: Any = None
+
+    fade_in = np.linspace(0.0, 1.0, _APBWE_OVERLAP, dtype=np.float32)[:, np.newaxis]
+    fade_out = 1.0 - fade_in
+    starts = list(range(0, max(1, total_in - _APBWE_CHUNK + 1), _APBWE_STEP))
+    if not starts or (starts[-1] + _APBWE_CHUNK < total_in):
+        last_start = starts[-1] + _APBWE_STEP if starts else 0
+        if last_start < total_in:
+            starts.append(last_start)
+    total_chunks = len(starts)
+
+    def _prep_chunk(c_pos: int) -> tuple[int, Any, int, list[tuple[Any, Any, int]]]:
+        c_end = min(total_in, c_pos + _APBWE_CHUNK)
+        seg = pcm[c_pos:c_end]
+        seg_len = len(seg)
+        feats: list[tuple[Any, Any, int]] = []
+        for c in range(ch):
+            ch_sig = seg[:, c]
+            pad_sig = np.pad(ch_sig, (0, _APBWE_NFFT - len(ch_sig))) if len(ch_sig) < _APBWE_NFFT else ch_sig
+            spec = _apbwe_stft(pad_sig)
+            log_amp = np.log(np.abs(spec) + 1e-4).astype(np.float32)[None]
+            pha = np.angle(spec).astype(np.float32)[None]
+            feats.append((log_amp, pha, len(pad_sig)))
+        return c_end, seg, seg_len, feats
+
+    def _infer_raw(active_sess: Any, feats: list[tuple[Any, Any, int]]) -> list[tuple[Any, Any, int]]:
+        raw_outs: list[tuple[Any, Any, int]] = []
+        for log_amp, pha, pad_len in feats:
+            outs = active_sess.run(out_names, {in_names[0]: log_amp, in_names[1]: pha})
+            raw_outs.append((outs[0][0], outs[1][0], pad_len))
+        return raw_outs
+
+    prev_tail: Any = None
+    with _StreamingWavWriter(dest_wav, 48000, ch, total_in) as writer, ThreadPoolExecutor(
+        max_workers=1
+    ) as prep_ex, ThreadPoolExecutor(max_workers=1) as post_ex:
+        def _post_and_write(
+            raw_outs: list[tuple[Any, Any, int]], seg_len: int, end: int, idx: int
+        ) -> None:
+            nonlocal prev_tail
+            cols = []
+            for log_amp_wb, pha_wb, pad_len in raw_outs:
+                amp_wb = np.exp(np.clip(log_amp_wb, -20.0, 10.0))
+                com = (amp_wb * (np.cos(pha_wb) + 1j * np.sin(pha_wb))).astype(np.complex64)
+                cols.append(_apbwe_istft(com, length=pad_len)[:seg_len])
+            pred_lr = np.stack(cols, axis=1).astype(np.float32, copy=False)
+
+            is_last = end >= total_in
+            if prev_tail is None:
+                if is_last or len(pred_lr) <= _APBWE_OVERLAP:
+                    to_write = pred_lr
+                else:
+                    to_write = pred_lr[:-_APBWE_OVERLAP]
+                    prev_tail = pred_lr[-_APBWE_OVERLAP:].copy()
+            else:
+                ov = min(_APBWE_OVERLAP, len(pred_lr), len(prev_tail))
+                blended = prev_tail[:ov] * fade_out[:ov] + pred_lr[:ov] * fade_in[:ov]
+                rest = pred_lr[ov:]
+                if is_last or len(rest) <= _APBWE_OVERLAP:
+                    to_write = np.concatenate([blended, rest], axis=0) if len(rest) else blended
+                    prev_tail = None
+                else:
+                    to_write = np.concatenate([blended, rest[:-_APBWE_OVERLAP]], axis=0)
+                    prev_tail = rest[-_APBWE_OVERLAP:].copy()
+
+            writer.write(to_write)
+            if progress_cb:
+                progress_cb(min(99.9, ((idx + 1) / total_chunks) * 100.0), "AP-BWE")
+
+        next_fut = prep_ex.submit(_prep_chunk, starts[0])
+        prev_post_fut: Any = None
+        for idx, _ in enumerate(starts):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Đã hủy")
+            end, seg, seg_len, feats = next_fut.result()
+            if idx + 1 < total_chunks:
+                next_fut = prep_ex.submit(_prep_chunk, starts[idx + 1])
+
+            if cpu_sess is None:
+                try:
+                    with _DML_LOCK:
+                        raw_outs = _infer_raw(sess, feats)
+                except Exception:
+                    stem_mod = sys.modules.get("ai_stem")
+                    rel_fn = getattr(stem_mod, "release_mdx_session", None) if stem_mod else None
+                    if callable(rel_fn):
+                        try:
+                            rel_fn()
+                        except Exception:
+                            pass
+                    try:
+                        with _DML_LOCK:
+                            raw_outs = _infer_raw(sess, feats)
+                    except Exception:
+                        raw_outs = []
+
+                ok = bool(raw_outs) and all(
+                    bool(np.all(np.isfinite(la))) and bool(np.all(np.isfinite(ph)))
+                    for la, ph, _ in raw_outs
+                )
+                if not ok:
+                    opts = ort.SessionOptions()
+                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                    opts.intra_op_num_threads = _CPU_THREADS
+                    opts.inter_op_num_threads = 1
+                    cpu_sess = ort.InferenceSession(
+                        str(APBWE_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
+                    )
+                    raw_outs = _infer_raw(cpu_sess, feats)
+            else:
+                raw_outs = _infer_raw(cpu_sess, feats)
+
+            if prev_post_fut is not None:
+                prev_post_fut.result()
+            prev_post_fut = post_ex.submit(_post_and_write, raw_outs, seg_len, end, idx)
+
+        if prev_post_fut is not None:
+            prev_post_fut.result()
+
+        return writer.finalize(max(1024, total_in * ch * 2), "AP-BWE")
