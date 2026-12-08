@@ -2,7 +2,9 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.2.0)
+## Tính năng chính (v1.3.0)
+
+- **Tự động Nhạc tính & Độ ấm Analog (`auto` + `ai_musical.py`)**: Tự động phân tích độ rộng stereo (`side_mid_db`), độ động (`PLR`) và thời lượng để áp **Stem-Aware Analog Warmth & Studio Plate/Room IR** cho bài lẻ `<= 15 phút` và **Streaming Room IR + Analog Warmth** cho DJ set dài `> 15 phút`, kết hợp tái tạo cao tần `NovaSR` lên tới `22+ kHz` hoàn toàn tự động.
 
 - **AI Master Toàn Diện (`master_ai`) & Tách AI Kép Ensemble (`stem_hq`)**: Kết hợp song song `Kim_Vocal_2` + `UVR-MDX-NET-Voc_FT`, khử vang nhẹ (`Reverb_HQ_By_FoxJoy`), lọc sạch Vocal bằng `DeepFilterNet3 48 kHz`, gom `MonoBass < 120 Hz` cho Beat, và tái tạo dải cao `15.5–23 kHz` bằng `NovaSR`.
 - **AI Siêu phân giải Siêu tốc `NovaSR` (`ai_novasr` & tự động trong `auto`)**: Tốc độ ~`10x realtime` trên GPU DirectML cho cả bài lẻ lẫn DJ set dài trên 1 tiếng, ghép dải `15–23 kHz` bằng lọc FIR tuyến tính pha + 64-bit EQ cắt kim sóng mang `16 kHz` và ghi WAV streaming không giới hạn dung lượng.
