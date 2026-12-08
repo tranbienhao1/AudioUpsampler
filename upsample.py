@@ -1,0 +1,1300 @@
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+from typing import Any, Callable, Iterable
+
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({
+    ".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg",
+    ".opus", ".wma", ".aiff", ".aif", ".alac",
+})
+
+OUTPUT_FORMATS: dict[str, dict[str, str]] = {
+    "flac16": {"ext": "flac", "label": "FLAC 16-bit (Nhẹ ~45%)"},
+    "flac24": {"ext": "flac", "label": "FLAC 24-bit (Hi-Res)"},
+    "m4a": {"ext": "m4a", "label": "AAC 256k (Rất gọn)"},
+    "opus": {"ext": "opus", "label": "Opus 192k (Siêu gọn)"},
+}
+FORMAT_LABEL_TO_KEY: dict[str, str] = {v["label"]: k for k, v in OUTPUT_FORMATS.items()}
+
+RNNOISE_MODEL_PATH = Path(__file__).with_name("models") / "rnnoise.rnnn"
+
+POST_LIMITER_FILTER = "alimiter=limit=0.8913:level=disabled"
+
+
+def _build_true_peak_limiter(final_rate: int, output_format: str, use_soxr: bool) -> str:
+    """4x-oversampled True Peak limiter guaranteeing <= -1.0 dBTP without inter-sample clipping."""
+    os_rate = min(384000, max(176400, final_rate * 4))
+    res_opt = "resampler=soxr:precision=20" if use_soxr else "resampler=swr"
+    down = f"aresample={final_rate}:{res_opt}"
+    if output_format == "flac16":
+        down += ":osf=s16:dither_method=triangular_hp"
+    return (
+        f"aresample={os_rate}:{res_opt},"
+        "alimiter=limit=0.8709:attack=5:release=50:level=disabled,"
+        f"{down}"
+    )
+ENHANCE_POST_FILTER = (
+    "crystalizer=i=1.2:c=1,"
+    "aexciter=level_in=1:level_out=1:amount=0.5:drive=3.5:blend=0:freq=9000:ceil=20000"
+)
+
+CLEAN_PRESETS: dict[str, str] = {
+    "off": "",
+    "auto": "",
+    "stem_pro": "",
+    "restore_pro": "",
+    "ai": "",
+    "deep": "",
+    "ai_sr": "",
+    "dj": (
+        "highpass=f=28:poles=2,afftdn=nr=14:nf=-30:tn=1,"
+        "equalizer=f=280:t=q:w=1.4:g=-1.5,"
+        "equalizer=f=3800:t=q:w=2.0:g=-1.5,"
+        "treble=g=1.5:f=12000:t=q:w=0.7"
+    ),
+    "master": (
+        "highpass=f=25:poles=2,afftdn=nr=14:nf=-30:tn=1,"
+        "mcompand='0.01,0.12 6 -45/-45,-25/-25,-12/-16,0/-6 200 | "
+        "0.008,0.1 6 -45/-45,-24/-24,-10/-13,0/-5 4000 | "
+        "0.004,0.08 6 -45/-45,-22/-22,-10/-14,0/-6 20000'"
+    ),
+    "music": "highpass=f=20:poles=2,adeclick,afftdn=nr=20:nf=-26:tn=1",
+    "enhance": "highpass=f=20:poles=2,adeclick,afftdn=nr=20:nf=-26:tn=1",
+    "hiss": "",
+    "voice": "",
+    "vinyl": (
+        "highpass=f=25:poles=2,adeclick=t=2,adeclip,"
+        "afftdn=nr=20:nf=-24:tn=1,anlmdn=s=0.00015:p=0.002:r=0.006"
+    ),
+}
+
+CLEAN_LABEL_TO_KEY: dict[str, str] = {
+    "Tắt": "off",
+    "Tự động (Thông minh)": "auto",
+    "Tách AI Vocal + Beat (Xử lý riêng từng lớp)": "stem_pro",
+    "Phục chế toàn diện (GTCRN + FlashSR + Bass Mono)": "restore_pro",
+    "Khử nhiễu AI (RNNoise)": "ai",
+    "Khử nhiễu cực mạnh (AI + FFT 3 tầng)": "deep",
+    "Tái tạo AI Super-Res (FlashSR)": "ai_sr",
+    "DJ / Live Set (Bass Mono + EQ sạch)": "dj",
+    "Studio Multiband 3 dải (Trầm/Trung/Cao)": "master",
+    "Nhạc sạch": "music",
+    "Tăng chi tiết & Sáng âm": "enhance",
+    "Khử rè & ù điện": "hiss",
+    "Giọng nói / Podcast": "voice",
+    "Phục chế bản thu cũ": "vinyl",
+}
+
+CLEAN_DESCRIPTIONS: dict[str, str] = {
+    "off": "Chỉ upsample thuần túy bằng bộ lọc độ chính xác cao, không can thiệp tín hiệu.",
+    "auto": "Thông minh & Sạch: sửa pha, ù 50/60 Hz, lệch L/R, EQ thích ứng 3 dải theo từng bài + chống clip.",
+    "stem_pro": "Dùng AI Kim_Vocal_2 tách riêng Vocal (lọc FFT mạnh + Gate + De-Esser) & Beat (cắt đục 220Hz + FFT) rồi trộn lại.",
+    "restore_pro": "Chuỗi toàn diện: Cắt lặng đầu + GTCRN AI + Khử vang + FlashSR 13k+ + Bass Mono <120Hz.",
+    "ai": "Khử nhiễu 2 tầng: FFT (-26 dB) + mạng nơ-ron RNNoise (mix 0.95) + limiter.",
+    "deep": "Khử nhiễu 3 tầng cực mạnh (FFT nr=28 + AI RNNoise 1.0 + FFT nr=14) giảm tới ~40 dB nhiễu.",
+    "ai_sr": "Làm sạch nhiễu nền rồi dùng FlashSR (ONNX) tái tạo dải tần cao bị cắt do nén.",
+    "dj": "Cắt sub < 28 Hz, gom Bass < 120 Hz về Mono chắc gọn, giảm đục/chói gắt, mở dải sáng.",
+    "master": "Nén đa băng tần 3 dải (Trầm/Trung/Cao) độc lập + Bass Mono < 120 Hz & mở rộng stereo.",
+    "music": "Lọc hạ âm 20 Hz, giảm nhiễu nền sạch sẽ (-30 dB) + limiter chống clip.",
+    "enhance": "Làm sạch nền (-30 dB) rồi tăng độ nét dải động (crystalizer) và hài âm cao (exciter).",
+    "hiss": "Khử tiếng xì & ù nền mạnh 2 tầng (HP 35Hz + cắt đục 220Hz + FFT 28/10 + Gate + De-Esser + LP 16.5k).",
+    "voice": "Cắt trầm < 80 Hz, khử nhiễu 2 tầng (FFT + AI RNNoise), giảm chói và cân bằng giọng nói.",
+    "vinyl": "Phục chế băng/đĩa cũ: xóa lách tách mạnh, chống clip và lọc nhiễu đa tầng NLM.",
+}
+
+_SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+def _ffmpeg_filter_path(path: Path) -> str:
+    return str(path.resolve()).replace("\\", "/").replace(":", "\\:")
+
+
+def build_ai_denoise_filter(mix: float = 0.85) -> str | None:
+    """Return an FFmpeg arnndn filter string when models/rnnoise.rnnn is present."""
+    if not RNNOISE_MODEL_PATH.is_file():
+        return None
+    escaped = _ffmpeg_filter_path(RNNOISE_MODEL_PATH)
+    return f"arnndn=m='{escaped}':mix={mix:.2f}"
+
+
+def _kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate an FFmpeg process and any Chocolatey shim child processes on Windows."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                creationflags=_SUBPROCESS_FLAGS,
+                timeout=5,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+
+
+@lru_cache(maxsize=4)
+def detect_soxr_support(ffmpeg: str | None = None) -> bool:
+    """Return True if FFmpeg supports libsoxr in aresample."""
+    ffmpeg_bin = ffmpeg or shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return False
+    res = subprocess.run(
+        [
+            ffmpeg_bin, "-hide_banner", "-nostdin", "-f", "lavfi",
+            "-i", "anullsrc=r=44100:cl=stereo", "-t", "0.05",
+            "-af", "aresample=48000:resampler=soxr", "-f", "null", "-",
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+    return res.returncode == 0
+
+
+def inspect_audio(source: Path) -> dict[str, Any]:
+    """Read basic audio stream metadata, duration, and cover-art presence via FFprobe."""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise RuntimeError("Không tìm thấy ffprobe. Hãy cài FFmpeg đầy đủ và thêm vào PATH.")
+    res = subprocess.run(
+        [ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(source)],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+    if res.returncode:
+        raise RuntimeError(res.stderr.strip() or "FFprobe không đọc được tệp")
+    payload = json.loads(res.stdout or "{}")
+    streams = payload.get("streams", [])
+    fmt = payload.get("format", {})
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not audio:
+        raise ValueError("Không tìm thấy audio stream trong tệp")
+    has_cover = any(
+        s.get("codec_type") == "video"
+        and int((s.get("disposition") or {}).get("attached_pic", 0) or 0) == 1
+        for s in streams
+    )
+    bit_rate = audio.get("bit_rate") or fmt.get("bit_rate") or 0
+    duration = audio.get("duration") or fmt.get("duration") or 0.0
+    return {
+        "codec": str(audio.get("codec_name", "unknown")),
+        "sample_rate": int(audio.get("sample_rate", 0) or 0),
+        "channels": int(audio.get("channels", 0) or 0),
+        "bit_rate": int(float(bit_rate) if bit_rate else 0),
+        "duration": float(duration) if duration else 0.0,
+        "has_cover": has_cover,
+    }
+
+
+def _extract_stat(text: str, pattern: str, default: float) -> float:
+    matches = re.findall(pattern, text, re.I)
+    if not matches:
+        return default
+    try:
+        val = float(matches[-1])
+        return val if math.isfinite(val) else default
+    except ValueError:
+        return default
+
+
+def _split_astats_blocks(log: str) -> list[str]:
+    """Group FFmpeg stderr lines by Parsed_astats_<id> instance in appearance order."""
+    blocks: dict[str, list[str]] = {}
+    order: list[str] = []
+    for line in log.splitlines():
+        m = re.match(r"^\[(Parsed_astats_\d+)\s+@", line)
+        if m:
+            tag = m.group(1)
+            if tag not in blocks:
+                blocks[tag] = []
+                order.append(tag)
+            blocks[tag].append(line)
+    sorted_tags = sorted(blocks.keys(), key=lambda t: int(t.rsplit("_", 1)[1]))
+    return ["\n".join(blocks[tag]) for tag in sorted_tags]
+
+
+def _extract_lr_rms(main_block: str) -> tuple[float | None, float | None]:
+    """Extract Channel 1 and Channel 2 RMS level dB from the main astats block."""
+    ch1: float | None = None
+    ch2: float | None = None
+    current_ch: str | None = None
+    for line in main_block.splitlines():
+        m_ch = re.search(r"Channel:\s*(\d+)", line)
+        if m_ch:
+            current_ch = m_ch.group(1)
+            continue
+        if "Overall" in line:
+            current_ch = None
+            continue
+        m_rms = re.search(r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", line, re.I)
+        if m_rms and current_ch in {"1", "2"}:
+            try:
+                val = float(m_rms.group(1))
+                if math.isfinite(val):
+                    if current_ch == "1":
+                        ch1 = val
+                    else:
+                        ch2 = val
+            except ValueError:
+                pass
+    return ch1, ch2
+
+
+def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> dict[str, Any]:
+    """Analyze signal metrics, 50/60 Hz hum, L/R balance, HF deficit, phase, LUFS, and True Peak."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Không tìm thấy FFmpeg. Hãy cài FFmpeg và thêm vào PATH.")
+
+    cmd = [ffmpeg, "-hide_banner", "-nostdin"]
+    if duration > 180.0:
+        start = max(0.0, duration / 2.0 - 30.0)
+        cmd += ["-ss", f"{start:.1f}", "-t", "60"]
+
+    is_stereo = channels == 2
+    if is_stereo:
+        filter_complex = (
+            "[0:a:0]asplit=8[m][b50][b60][b85][lo][md][hi][ph];"
+            "[m]astats=metadata=0:reset=0,ebur128=peak=true[o0];"
+            "[b50]bandpass=f=50:width_type=q:w=15,astats=metadata=0:reset=0[o1];"
+            "[b60]bandpass=f=60:width_type=q:w=15,astats=metadata=0:reset=0[o2];"
+            "[b85]bandpass=f=85:width_type=q:w=10,astats=metadata=0:reset=0[o3];"
+            "[lo]bandpass=f=110:width_type=q:w=0.8,astats=metadata=0:reset=0[o4];"
+            "[md]bandpass=f=900:width_type=q:w=0.6,astats=metadata=0:reset=0[o5];"
+            "[hi]bandpass=f=6000:width_type=q:w=0.7,astats=metadata=0:reset=0[o6];"
+            "[ph]aphasemeter=video=0,ametadata=mode=print:key=lavfi.aphasemeter.phase[o7]"
+        )
+        maps = [
+            "-map", "[o0]", "-map", "[o1]", "-map", "[o2]", "-map", "[o3]",
+            "-map", "[o4]", "-map", "[o5]", "-map", "[o6]", "-map", "[o7]",
+        ]
+    else:
+        filter_complex = (
+            "[0:a:0]asplit=7[m][b50][b60][b85][lo][md][hi];"
+            "[m]astats=metadata=0:reset=0,ebur128=peak=true[o0];"
+            "[b50]bandpass=f=50:width_type=q:w=15,astats=metadata=0:reset=0[o1];"
+            "[b60]bandpass=f=60:width_type=q:w=15,astats=metadata=0:reset=0[o2];"
+            "[b85]bandpass=f=85:width_type=q:w=10,astats=metadata=0:reset=0[o3];"
+            "[lo]bandpass=f=110:width_type=q:w=0.8,astats=metadata=0:reset=0[o4];"
+            "[md]bandpass=f=900:width_type=q:w=0.6,astats=metadata=0:reset=0[o5];"
+            "[hi]bandpass=f=6000:width_type=q:w=0.7,astats=metadata=0:reset=0[o6]"
+        )
+        maps = [
+            "-map", "[o0]", "-map", "[o1]", "-map", "[o2]", "-map", "[o3]",
+            "-map", "[o4]", "-map", "[o5]", "-map", "[o6]",
+        ]
+
+    cmd += ["-i", str(source), "-filter_complex", filter_complex, *maps, "-f", "null", "-"]
+    res = subprocess.run(
+        cmd,
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=_SUBPROCESS_FLAGS,
+    )
+    if res.returncode:
+        raise RuntimeError(res.stderr.strip() or "FFmpeg astats/ebur128 phân tích thất bại")
+
+    log = res.stderr or ""
+    blocks = _split_astats_blocks(log)
+    main_blk = blocks[0] if len(blocks) > 0 else log
+    b50_blk = blocks[1] if len(blocks) > 1 else ""
+    b60_blk = blocks[2] if len(blocks) > 2 else ""
+    b85_blk = blocks[3] if len(blocks) > 3 else ""
+    lo_blk = blocks[4] if len(blocks) > 4 else ""
+    md_blk = blocks[5] if len(blocks) > 5 else ""
+    hi_blk = blocks[6] if len(blocks) > 6 else ""
+
+    peak_main = _extract_stat(main_blk, r"Peak level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_main = _extract_stat(main_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_50 = _extract_stat(b50_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_60 = _extract_stat(b60_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_85 = _extract_stat(b85_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_low = _extract_stat(lo_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_mid = _extract_stat(md_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+    rms_high = _extract_stat(hi_blk, r"RMS level dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0)
+
+    ref_low = max(rms_85, rms_main - 22.0)
+    hum_50 = rms_50 > -40.0 and rms_50 > (ref_low + 12.0)
+    hum_60 = rms_60 > -40.0 and rms_60 > (ref_low + 12.0)
+    crest_db = (peak_main - rms_main) if (peak_main > -90.0 and rms_main > -90.0) else 0.0
+
+    phase_vals = [float(x) for x in re.findall(r"lavfi\.aphasemeter\.phase=([-+]?\d+(?:\.\d+)?)", log)]
+    phase_corr = sum(phase_vals) / len(phase_vals) if phase_vals else 1.0
+    phase_inverted = is_stereo and phase_corr < -0.25
+
+    rms_l, rms_r = _extract_lr_rms(main_blk)
+    lr_diff = (rms_l - rms_r) if (rms_l is not None and rms_r is not None) else 0.0
+
+    return {
+        "dc_offset": _extract_stat(main_blk, r"DC offset:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", 0.0),
+        "peak_db": peak_main,
+        "rms_db": rms_main,
+        "crest_db": crest_db,
+        "rms_trough_db": _extract_stat(main_blk, r"RMS t(?:h)?rough dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0),
+        "noise_floor_db": _extract_stat(main_blk, r"Noise floor dB:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", -99.0),
+        "flat_factor": _extract_stat(main_blk, r"Flat factor:\s*([-+]?\d+(?:\.\d+)?|-?inf|nan)", 0.0),
+        "integrated_lufs": _extract_stat(log, r"I:\s*([-+]?\d+(?:\.\d+)?)\s*LUFS", -99.0),
+        "true_peak_db": _extract_stat(log, r"True peak:\s*Peak:\s*([-+]?\d+(?:\.\d+)?)\s*dBFS", -99.0),
+        "hum_50": hum_50,
+        "hum_60": hum_60,
+        "rms_low_db": rms_low,
+        "rms_mid_db": rms_mid,
+        "rms_high_db": rms_high,
+        "phase_corr": phase_corr,
+        "phase_inverted": phase_inverted,
+        "rms_left_db": rms_l,
+        "rms_right_db": rms_r,
+        "lr_diff_db": lr_diff,
+    }
+
+
+def build_auto_filters(
+    stats: dict[str, Any],
+    normalize: bool = False,
+    channels: int = 2,
+    skip_denoise: bool = False,
+) -> tuple[list[str], str]:
+    """Build clean adaptive filters from phase, hum, L/R balance, and 3-band tonal tilt."""
+    pre: list[str] = ["highpass=f=28:poles=2"]
+    lufs = float(stats["integrated_lufs"])
+    tp = float(stats["true_peak_db"])
+    notes: list[str] = [f"in={lufs:.1f}LUFS", f"TP={tp:.1f}dB"]
+
+    if channels == 2 and stats.get("phase_inverted"):
+        pre.append("aeval='val(0)|-val(1)'")
+        notes.append("phase_fix")
+
+    if abs(float(stats["dc_offset"])) > 0.001:
+        notes.append(f"DC={stats['dc_offset']:.4f}")
+
+    if stats.get("hum_50"):
+        pre.append("bandreject=f=50:width_type=q:w=25")
+        notes.append("hum50")
+    if stats.get("hum_60"):
+        pre.append("bandreject=f=60:width_type=q:w=25")
+        notes.append("hum60")
+
+    rms_l = stats.get("rms_left_db")
+    rms_r = stats.get("rms_right_db")
+    lr_diff = float(stats.get("lr_diff_db", 0.0))
+    if rms_l is not None and rms_r is not None and rms_l > -70.0 and rms_r > -70.0 and 2.0 <= abs(lr_diff) <= 10.0:
+        atten = 10.0 ** (-min(6.0, abs(lr_diff)) / 20.0)
+        if lr_diff > 0:
+            pre.append(f"pan=stereo|c0={atten:.4f}*c0|c1=c1")
+        else:
+            pre.append(f"pan=stereo|c0=c0|c1={atten:.4f}*c1")
+        notes.append(f"bal_LR({lr_diff:+.1f}dB)")
+
+    if not normalize:
+        if tp >= -0.2 or float(stats["peak_db"]) >= -0.3 or float(stats["flat_factor"]) > 0.0:
+            headroom = max(-3.0, min(-1.0, -(tp + 1.0))) if tp > -90.0 else -1.0
+            pre.append(f"volume={headroom:.2f}dB")
+            notes.append(f"headroom={headroom:.1f}dB")
+
+    r_lo = float(stats.get("rms_low_db", -99.0))
+    r_md = float(stats.get("rms_mid_db", -99.0))
+    r_hi = float(stats.get("rms_high_db", -99.0))
+    if r_md > -65.0:
+        if r_lo > r_md + 4.0:
+            cut = max(-2.5, -(r_lo - r_md - 3.0) * 0.5)
+            pre.append(f"equalizer=f=220:t=q:w=1.2:g={cut:.1f}")
+            notes.append(f"eq_demud({cut:.1f}dB)")
+        elif -70.0 < r_lo < r_md - 6.0:
+            pre.append("equalizer=f=90:t=q:w=0.9:g=1.5")
+            notes.append("eq_warm")
+
+        if -70.0 < r_hi < r_md - 10.0:
+            pre.append("treble=g=1.5:f=8000:t=q:w=0.7")
+            notes.append("eq_bright")
+        elif r_hi > r_md + 1.0:
+            pre.extend(["treble=g=-1.5:f=9500:t=q:w=0.7", "deesser=i=0.25:m=0.3:f=0.5:s=o"])
+            notes.append("eq_tame")
+
+    if not skip_denoise:
+        pre.extend([
+            "adeclick",
+            "afftdn=nr=22:nf=-25:tn=1",
+            "compand=attacks=0.015:decays=0.22:points=-80/-100|-44/-58|-34/-34|0/0",
+        ])
+        notes.append("denoise(strong)")
+
+    return pre, ", ".join(notes)
+
+
+def _build_linear_normalize_filter(stats: dict[str, Any]) -> tuple[str | None, bool, str | None]:
+    """Compute a dynamics-preserving linear gain filter targeting -14 LUFS."""
+    lufs = float(stats["integrated_lufs"])
+    tp = float(stats["true_peak_db"])
+    if lufs <= -60.0 or tp <= -90.0:
+        return "loudnorm=I=-14:TP=-1:LRA=11", False, "norm(1pass)"
+
+    needed_gain = max(-12.0, min(12.0, -14.0 - lufs))
+    projected_tp = tp + needed_gain
+    if abs(needed_gain) < 0.3:
+        return None, False, None
+    if projected_tp <= -1.0:
+        return f"volume={needed_gain:+.2f}dB", False, f"lin_norm({needed_gain:+.1f}dB)"
+    if projected_tp <= 2.5:
+        return f"volume={needed_gain:+.2f}dB", True, f"lin_norm({needed_gain:+.1f}dB+lim)"
+    return "loudnorm=I=-14:TP=-1:LRA=11", False, "norm(loudnorm)"
+
+
+def upsample_to_flac(
+    source: Path,
+    output_dir: Path | None = None,
+    sample_rate: int | None = 48000,
+    overwrite: bool = False,
+    clean: str = "off",
+    normalize: bool = False,
+    info_out: list[str] | None = None,
+    output_format: str = "flac16",
+    cancel_event: threading.Event | None = None,
+    proc_registry: list[subprocess.Popen[str]] | None = None,
+    proc_lock: threading.Lock | None = None,
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> Path | None:
+    """Upsample, restore with AI/adaptive DSP, and/or normalize audio. Returns None if skipped."""
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Đã hủy")
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Không tìm thấy FFmpeg. Hãy cài FFmpeg và thêm vào PATH.")
+    source = source.expanduser().resolve()
+    if not source.is_file():
+        raise FileNotFoundError(source)
+    if source.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        raise ValueError(f"Định dạng không hỗ trợ: {source.suffix}")
+    if clean not in CLEAN_PRESETS:
+        raise ValueError(f"clean chỉ nhận: {', '.join(CLEAN_PRESETS)}")
+    if output_format not in OUTPUT_FORMATS:
+        raise ValueError(f"output_format chỉ nhận: {', '.join(OUTPUT_FORMATS)}")
+
+    target_rate = None if (sample_rate is None or sample_rate == 0) else sample_rate
+    if target_rate is not None and not 8000 <= target_rate <= 384000:
+        raise ValueError("Sample rate đích phải từ 8000 đến 384000 Hz (hoặc 0 để giữ nguyên)")
+
+    if target_rate is not None:
+        if output_format == "opus" and target_rate > 48000:
+            target_rate = 48000
+        elif output_format == "m4a" and target_rate > 96000:
+            target_rate = 96000
+
+    info = (
+        inspect_audio(source)
+        if shutil.which("ffprobe")
+        else {"sample_rate": 0, "has_cover": False, "duration": 0.0, "channels": 2}
+    )
+    source_rate = int(info.get("sample_rate", 0) or 0)
+    duration_sec = float(info.get("duration", 0.0) or 0.0)
+    channels = int(info.get("channels", 2) or 2)
+    ext = OUTPUT_FORMATS[output_format]["ext"]
+
+    do_resample = target_rate is not None and (not source_rate or target_rate > source_rate)
+    if not do_resample and clean == "off" and not normalize and source.suffix.lower() == f".{ext}":
+        return None
+
+    folder = output_dir.expanduser().resolve() if output_dir else source.parent
+    folder.mkdir(parents=True, exist_ok=True)
+
+    suffix_parts: list[str] = []
+    if do_resample:
+        suffix_parts.append(f"{target_rate}Hz")
+    if clean != "off":
+        suffix_parts.append(clean)
+    if normalize:
+        suffix_parts.append("norm")
+    if not suffix_parts:
+        suffix_parts.append(output_format)
+    dest = folder / f"{source.stem}_{'_'.join(suffix_parts)}.{ext}"
+
+    if dest.resolve() == source:
+        raise ValueError("Tệp đầu ra trùng với tệp đầu vào")
+    if dest.exists() and not overwrite:
+        raise FileExistsError(f"Đã tồn tại: {dest} (dùng --overwrite để ghi đè)")
+
+    temp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    sr_wav_path: Path | None = None
+    stem_paths: tuple[Path, Path] | None = None
+
+    try:
+        filters: list[str] = []
+        notes_list: list[str] = []
+        stats: dict[str, Any] | None = None
+        used_arnndn = False
+        need_limiter = clean != "off"
+        used_loudnorm = False
+        use_mono_bass = False
+        stereo_width = 1.12
+        auto_neural_full = False
+        auto_air_polish = False
+
+        if clean in {"auto", "normalize"} or normalize:
+            stats = analyze_signal(source, duration=duration_sec, channels=channels)
+
+        if clean == "stem_pro":
+            import ai_stem
+
+            if not ai_stem.is_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/Kim_Vocal_2.onnx để chạy tách AI Vocal + Beat."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="stem_pro_")
+            v_wav = Path(temp_ctx.name) / "vocal.wav"
+            i_wav = Path(temp_ctx.name) / "inst.wav"
+
+            def _on_stem_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
+
+            stem_paths = ai_stem.separate_stems(
+                source,
+                v_wav,
+                i_wav,
+                cancel_event=cancel_event,
+                progress_cb=_on_stem_prog,
+            )
+            notes_list.append("StemAI(KimVocal2)")
+        elif clean == "restore_pro":
+            import ai_sr
+
+            if not ai_sr.is_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/flashsr.onnx để chạy Phục chế toàn diện."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="restore_pro_")
+            sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+
+            def _on_ai_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
+
+            _, sr_out_rate = ai_sr.run_neural_restore(
+                source,
+                sr_wav_path,
+                channels=channels,
+                use_gtcrn=True,
+                use_flashsr=True,
+                cancel_event=cancel_event,
+                progress_cb=_on_ai_prog,
+            )
+            filters.extend([
+                "silenceremove=start_periods=1:start_silence=0.15:start_threshold=-55dB:detection=peak",
+                "compand=attacks=0.01:decays=0.25:points=-80/-95|-42/-52|-28/-28|0/0",
+                "equalizer=f=280:t=q:w=1.4:g=-1.5",
+                "equalizer=f=3800:t=q:w=2.0:g=-1.5",
+                "treble=g=1.5:f=12000:t=q:w=0.7",
+            ])
+            use_mono_bass = channels == 2
+            notes_list.append(
+                f"RestorePro({'GTCRN+' if ai_sr.is_gtcrn_available() else ''}FlashSR+Dereverb+MonoBass)"
+            )
+            auto_neural_full = source_rate <= 24000
+        elif clean == "ai_sr":
+            import ai_sr
+
+            if not ai_sr.is_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/flashsr.onnx để chạy Tái tạo AI (FlashSR)."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="flashsr_")
+            sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+
+            def _on_ai_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
+
+            ai_sr.run_flashsr(
+                source,
+                sr_wav_path,
+                channels=channels,
+                cancel_event=cancel_event,
+                progress_cb=_on_ai_prog,
+            )
+            notes_list.append("FlashSR(AI 13k+)" if source_rate > 24000 else "FlashSR(AI full)")
+            auto_neural_full = source_rate <= 24000
+
+        if clean == "auto" and stats is not None:
+            auto_use_sr = duration_sec <= 300.0 and 0 < source_rate <= 22050
+            auto_neural_used = False
+
+            if auto_use_sr:
+                import ai_sr
+
+                if ai_sr.is_available():
+                    temp_ctx = tempfile.TemporaryDirectory(prefix="autonr_")
+                    sr_wav_path = Path(temp_ctx.name) / "sr_48k.wav"
+
+                    def _on_auto_ai(pct: float, sp: str) -> None:
+                        if progress_cb:
+                            progress_cb(pct * 0.75, sp)
+
+                    ai_sr.run_neural_restore(
+                        source,
+                        sr_wav_path,
+                        channels=channels,
+                        use_gtcrn=False,
+                        use_flashsr=True,
+                        cancel_event=cancel_event,
+                        progress_cb=_on_auto_ai,
+                    )
+                    auto_neural_used = True
+                    auto_neural_full = True
+                    notes_list.append("FlashSR(low-rate)")
+
+            auto_pre, auto_note = build_auto_filters(
+                stats, normalize=normalize, channels=channels, skip_denoise=auto_neural_used
+            )
+            filters.extend(auto_pre)
+            notes_list.append(auto_note)
+        elif clean == "deep":
+            filters.extend(["highpass=f=35:poles=2", "adeclick", "afftdn=nr=28:nf=-20:tn=1"])
+            ai_flt = build_ai_denoise_filter(mix=1.0)
+            if ai_flt:
+                filters.append(ai_flt)
+                used_arnndn = True
+                notes_list.append("Deep(FFT28+RNNoise1.0+FFT14)")
+            else:
+                notes_list.append("Deep(FFT28+FFT14)")
+            filters.extend([
+                "afftdn=nr=14:nf=-30:tn=1",
+                "compand=attacks=0.015:decays=0.22:points=-80/-100|-44/-58|-32/-32|0/0",
+            ])
+        elif clean == "ai":
+            filters.extend(["highpass=f=25:poles=2", "afftdn=nr=16:nf=-26:tn=1"])
+            ai_flt = build_ai_denoise_filter(mix=0.95)
+            if ai_flt:
+                filters.append(ai_flt)
+                used_arnndn = True
+                notes_list.append("FFT16+RNNoise(0.95)")
+            else:
+                filters.append("afftdn=nr=22:nf=-22:tn=1")
+        elif clean == "hiss":
+            filters.extend([
+                "highpass=f=35:poles=2",
+                "equalizer=f=220:t=q:w=1.2:g=-2.5",
+                "bandreject=f=50:width_type=q:w=25",
+                "bandreject=f=60:width_type=q:w=25",
+                "adeclick",
+                "afftdn=nr=28:nf=-22:tn=1",
+                "compand=attacks=0.015:decays=0.22:points=-80/-100|-45/-58|-33/-33|0/0",
+                "afftdn=nr=10:nf=-34:tn=1",
+                "deesser=i=0.45:m=0.4:f=0.5:s=o",
+                "treble=g=-2.5:f=10000:t=q:w=0.7",
+                "lowpass=f=16500:poles=2",
+            ])
+            notes_list.append("DeHiss(Clear+FFT28+Gate+FFT10+LP16.5k)")
+        elif clean == "voice":
+            filters.extend(["highpass=f=80:poles=2", "adeclick", "afftdn=nr=20:nf=-24:tn=1"])
+            ai_flt = build_ai_denoise_filter(mix=0.95)
+            if ai_flt:
+                filters.append(ai_flt)
+                used_arnndn = True
+                notes_list.append("FFT20+RNNoise(0.95)")
+            filters.extend(["deesser=i=0.4:m=0.5:f=0.5:s=o", "speechnorm=e=6.25:r=0.0001:l=1"])
+        elif clean == "dj":
+            filters.append(CLEAN_PRESETS["dj"])
+            use_mono_bass = channels == 2
+            notes_list.append("DJ(EQ+MonoBass120Hz)" if use_mono_bass else "DJ(EQ)")
+        elif clean == "master":
+            filters.append(CLEAN_PRESETS["master"])
+            use_mono_bass = channels == 2
+            notes_list.append("Studio(3Band+MonoBass)" if use_mono_bass else "Studio(3Band)")
+        elif clean not in {"off", "ai_sr", "restore_pro", "stem_pro"}:
+            filters.append(CLEAN_PRESETS[clean])
+
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Đã hủy")
+
+        if normalize and stats is not None:
+            norm_flt, norm_lim, norm_note = _build_linear_normalize_filter(stats)
+            if norm_flt:
+                filters.append(norm_flt)
+                if norm_flt.startswith("loudnorm="):
+                    used_loudnorm = True
+            if norm_lim:
+                need_limiter = True
+            if norm_note:
+                notes_list.append(norm_note)
+
+        if info_out is not None and notes_list:
+            info_out.append(", ".join(notes_list))
+
+        pre_count = len(filters)
+
+        if do_resample:
+            af_res = (
+                f"aresample={target_rate}:resampler=soxr:precision=24"
+                if detect_soxr_support(ffmpeg)
+                else f"aresample={target_rate}:resampler=swr:filter_size=32:phase_shift=10:kaiser_beta=9"
+            )
+            if output_format == "flac16":
+                af_res += ":osf=s16:dither_method=triangular_hp"
+            filters.append(af_res)
+        elif output_format == "flac16":
+            dither_stage = "aresample=osf=s16:dither_method=triangular_hp"
+            if (used_arnndn or used_loudnorm) and source_rate:
+                dither_stage = f"aresample={source_rate}:osf=s16:dither_method=triangular_hp"
+            filters.append(dither_stage)
+        elif (used_arnndn or used_loudnorm) and source_rate:
+            filters.append(f"aresample={source_rate}")
+
+        if clean == "enhance":
+            filters.append(ENHANCE_POST_FILTER)
+        elif auto_air_polish:
+            filters.append(
+                "crystalizer=i=1.0:c=1,"
+                "aexciter=level_in=1:level_out=1:amount=0.4:drive=3.0:blend=0:freq=9000:ceil=20000"
+            )
+
+        if need_limiter:
+            final_rate = (
+                target_rate
+                if (do_resample and target_rate)
+                else (48000 if sr_wav_path is not None else (source_rate or 48000))
+            )
+            filters.append(
+                _build_true_peak_limiter(final_rate, output_format, detect_soxr_support(ffmpeg))
+            )
+
+        if clean != "off":
+            filters.append("asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.12:curve=cub")
+        elif normalize or do_resample:
+            filters.append("asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.025:curve=cub")
+
+        if used_loudnorm and output_format in {"flac16", "flac24"}:
+            filters.append("asetnsamples=n=4096:p=0")
+
+        cmd = [
+            ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-progress", "pipe:1",
+            "-y" if overwrite else "-n",
+            "-i", str(source),
+        ]
+        if stem_paths is not None:
+            v_wav, i_wav = stem_paths
+            cmd += ["-i", str(v_wav), "-i", str(i_wav)]
+            voc_chain = (
+                "highpass=f=85:poles=2,"
+                "adeclick,"
+                "afftdn=nr=24:nf=-24:tn=1,"
+                "compand=attacks=0.015:decays=0.20:points=-80/-100|-44/-58|-32/-32|0/0,"
+                "deesser=i=0.4:m=0.4:f=0.5:s=o,"
+                "equalizer=f=3200:t=q:w=1.2:g=1.2"
+            )
+            inst_chain = (
+                "highpass=f=28:poles=2,"
+                "adeclick,"
+                "equalizer=f=220:t=q:w=1.2:g=-1.5,"
+                "afftdn=nr=20:nf=-28:tn=1"
+            )
+            post_chain = ",".join(filters) if filters else "anull"
+            fc_stem = (
+                f"[1:a:0]{voc_chain}[voc_p];"
+                f"[2:a:0]{inst_chain}[inst_p];"
+                f"[voc_p][inst_p]amix=inputs=2:normalize=0:duration=first[stem_mix];"
+                f"[stem_mix]{post_chain}[outa]"
+            )
+            cmd += ["-filter_complex", fc_stem, "-map", "[outa]"]
+        elif sr_wav_path is not None:
+            cmd += ["-i", str(sr_wav_path)]
+            if auto_neural_full:
+                fc_base = "[1:a:0]highpass=f=20:poles=2[sr_out]"
+            else:
+                fc_base = (
+                    "[0:a:0]aresample=48000,highpass=f=20:poles=2,"
+                    "adeclick,afftdn=nr=22:nf=-25:tn=1,lowpass=f=13000:poles=2[lo];"
+                    "[1:a:0]highpass=f=13000:poles=2,afftdn=nr=12:nf=-34:tn=1[hi];"
+                    "[lo][hi]amix=inputs=2:normalize=0:duration=first[sr_out]"
+                )
+            if use_mono_bass:
+                pre_chain = ",".join(filters[:pre_count]) if pre_count else "anull"
+                post_chain = ",".join(filters[pre_count:]) if len(filters) > pre_count else "anull"
+                fc_ms = (
+                    f"{fc_base};"
+                    f"[sr_out]{pre_chain}[pre];"
+                    "[pre]asplit=2[sub][top];"
+                    "[sub]lowpass=f=120:poles=2,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
+                    f"[top]highpass=f=120:poles=2,stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
+                    "[subm][topw]amix=inputs=2:normalize=0:duration=first[ms];"
+                    f"[ms]{post_chain}[outa]"
+                )
+                cmd += ["-filter_complex", fc_ms, "-map", "[outa]"]
+            else:
+                post_chain = ",".join(filters) if filters else "anull"
+                cmd += ["-filter_complex", f"{fc_base};[sr_out]{post_chain}[outa]", "-map", "[outa]"]
+        elif use_mono_bass:
+            pre_chain = ",".join(filters[:pre_count]) if pre_count else "anull"
+            post_chain = ",".join(filters[pre_count:]) if len(filters) > pre_count else "anull"
+            fc_ms = (
+                f"[0:a:0]{pre_chain}[pre];"
+                "[pre]asplit=2[sub][top];"
+                "[sub]lowpass=f=120:poles=2,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[subm];"
+                f"[top]highpass=f=120:poles=2,stereotools=mlev=1:slev={stereo_width:.2f}[topw];"
+                "[subm][topw]amix=inputs=2:normalize=0:duration=first[ms];"
+                f"[ms]{post_chain}[outa]"
+            )
+            cmd += ["-filter_complex", fc_ms, "-map", "[outa]"]
+        else:
+            cmd += ["-map", "0:a:0"]
+            if filters:
+                cmd += ["-af", ",".join(filters)]
+
+        cmd += ["-map_metadata", "0"]
+        if output_format != "opus" and info.get("has_cover"):
+            cmd += ["-map", "0:v:0", "-c:v", "copy", "-disposition:v:0", "attached_pic"]
+        else:
+            cmd += ["-vn"]
+        if do_resample:
+            cmd += ["-ar", str(target_rate)]
+        elif sr_wav_path is not None:
+            cmd += ["-ar", "48000"]
+
+        if output_format == "flac16":
+            cmd += ["-c:a", "flac", "-compression_level", "5", "-sample_fmt", "s16"]
+        elif output_format == "flac24":
+            cmd += ["-c:a", "flac", "-compression_level", "5", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+        elif output_format == "m4a":
+            cmd += ["-c:a", "aac", "-b:a", "256k"]
+        elif output_format == "opus":
+            cmd += ["-c:a", "libopus", "-b:a", "192k", "-vbr", "on", "-compression_level", "10"]
+
+        cmd.append(str(dest))
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_SUBPROCESS_FLAGS,
+        )
+        if proc_registry is not None:
+            if proc_lock is not None:
+                with proc_lock:
+                    proc_registry.append(proc)
+            else:
+                proc_registry.append(proc)
+
+        stderr_chunks: list[str] = []
+
+        def _drain_stderr() -> None:
+            if proc.stderr is not None:
+                stderr_chunks.append(proc.stderr.read())
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+
+        current_speed = ""
+        try:
+            if proc.stdout is not None:
+                for raw_line in proc.stdout:
+                    if cancel_event and cancel_event.is_set():
+                        _kill_process_tree(proc)
+                        break
+                    line = raw_line.strip()
+                    if line.startswith("speed="):
+                        current_speed = line.split("=", 1)[1].strip()
+                    elif line.startswith("out_time_us=") and progress_cb and duration_sec > 0:
+                        try:
+                            us = int(line.split("=", 1)[1])
+                            pct = min(99.9, max(0.0, (us / (duration_sec * 1_000_000.0)) * 100.0))
+                            if sr_wav_path is not None or stem_paths is not None:
+                                pct = 75.0 + pct * 0.25
+                            progress_cb(pct, current_speed)
+                        except ValueError:
+                            pass
+            proc.wait()
+            err_thread.join(timeout=2.0)
+        finally:
+            if proc_registry is not None:
+                if proc_lock is not None:
+                    with proc_lock:
+                        if proc in proc_registry:
+                            proc_registry.remove(proc)
+                elif proc in proc_registry:
+                    proc_registry.remove(proc)
+
+        if cancel_event and cancel_event.is_set():
+            dest.unlink(missing_ok=True)
+            raise InterruptedError("Đã hủy")
+
+        if proc.returncode:
+            dest.unlink(missing_ok=True)
+            message = "".join(stderr_chunks).strip()
+            raise RuntimeError(message or "FFmpeg xử lý thất bại")
+        return dest
+    finally:
+        if temp_ctx is not None:
+            temp_ctx.cleanup()
+
+
+def collect_audio_files(paths: Iterable[Path]) -> list[Path]:
+    """Expand files and folders recursively into a deduplicated list of audio files."""
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for raw in paths:
+        target = raw.expanduser().resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"Không tìm thấy: {raw}")
+        if target.is_file():
+            if target.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                raise ValueError(f"Định dạng không hỗ trợ: {target.name}")
+            if target not in seen:
+                seen.add(target)
+                files.append(target)
+        elif target.is_dir():
+            for p in sorted(target.rglob("*"), key=lambda x: str(x).lower()):
+                if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS and p not in seen:
+                    seen.add(p)
+                    files.append(p)
+    return files
+
+
+def _format_eta(seconds: float) -> str:
+    """Format remaining seconds as a compact human-readable ETA string."""
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"~{sec}s"
+    if sec < 3600:
+        m, s = divmod(sec, 60)
+        return f"~{m}m{s:02d}s"
+    h, rem = divmod(sec, 3600)
+    return f"~{h}h{rem // 60:02d}m"
+
+
+class UpsampleApp(tk.Tk):
+    """Minimal Tkinter GUI with live progress %, ETA, and safe process-tree cancellation."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.title("Audio Upsampler & Phục chế AI")
+        self.geometry("730x490")
+        self.minsize(650, 420)
+
+        self.files: list[Path] = []
+        self.output_var = tk.StringVar()
+        self.rate_var = tk.StringVar(value="48000 Hz")
+        self.format_var = tk.StringVar(value=OUTPUT_FORMATS["flac16"]["label"])
+        self.clean_var = tk.StringVar(value="Tự động (Thông minh)")
+        self.normalize_var = tk.BooleanVar(value=False)
+        self.overwrite_var = tk.BooleanVar(value=False)
+        self.desc_var = tk.StringVar(value=CLEAN_DESCRIPTIONS["auto"])
+        self.status_var = tk.StringVar(value="Chọn tệp hoặc thư mục rồi bấm Bắt đầu.")
+
+        self._running = False
+        self._last_output_dir: Path | None = None
+        self._cancel_event = threading.Event()
+        self._proc_lock = threading.Lock()
+        self._active_procs: list[subprocess.Popen[str]] = []
+
+        frame = ttk.Frame(self, padding=14)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(frame, text="Audio Upsampler & Phục chế AI", font=("Segoe UI", 14, "bold")).pack(anchor="w")
+
+        btn_row = ttk.Frame(frame)
+        btn_row.pack(fill="x", pady=8)
+        ttk.Button(btn_row, text="Thêm tệp...", command=self._add_files).pack(side="left")
+        ttk.Button(btn_row, text="Thêm thư mục...", command=self._add_folder).pack(side="left", padx=6)
+        ttk.Button(btn_row, text="Xóa danh sách", command=self._clear).pack(side="left")
+
+        self.listbox = tk.Listbox(frame, height=10, selectmode=tk.EXTENDED)
+        self.listbox.pack(fill="both", expand=True)
+
+        opt_row1 = ttk.Frame(frame)
+        opt_row1.pack(fill="x", pady=(8, 4))
+        ttk.Label(opt_row1, text="Đầu ra:").pack(side="left")
+        ttk.Combobox(
+            opt_row1, textvariable=self.format_var, state="readonly",
+            values=tuple(FORMAT_LABEL_TO_KEY.keys()), width=23,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Label(opt_row1, text="Sample rate:").pack(side="left")
+        ttk.Combobox(
+            opt_row1, textvariable=self.rate_var, state="readonly",
+            values=("Giữ nguyên", "48000 Hz", "96000 Hz", "192000 Hz"), width=12,
+        ).pack(side="left", padx=(6, 12))
+        ttk.Checkbutton(opt_row1, text="Chuẩn hóa -14 LUFS", variable=self.normalize_var).pack(side="left")
+        ttk.Checkbutton(opt_row1, text="Ghi đè", variable=self.overwrite_var).pack(side="left", padx=(10, 0))
+
+        opt_row2 = ttk.Frame(frame)
+        opt_row2.pack(fill="x", pady=(0, 4))
+        ttk.Label(opt_row2, text="Xử lý âm thanh:").pack(side="left")
+        clean_cb = ttk.Combobox(
+            opt_row2, textvariable=self.clean_var, state="readonly",
+            values=tuple(CLEAN_LABEL_TO_KEY.keys()), width=24,
+        )
+        clean_cb.pack(side="left", padx=(6, 10))
+        clean_cb.bind("<<ComboboxSelected>>", self._on_clean_change)
+        ttk.Label(opt_row2, textvariable=self.desc_var, foreground="#444444", wraplength=415).pack(side="left", fill="x")
+
+        out_row = ttk.Frame(frame)
+        out_row.pack(fill="x", pady=(4, 8))
+        ttk.Label(out_row, text="Thư mục xuất:").pack(side="left")
+        ttk.Entry(out_row, textvariable=self.output_var).pack(side="left", fill="x", expand=True, padx=6)
+        ttk.Button(out_row, text="Chọn...", command=self._browse_out).pack(side="left")
+        ttk.Button(out_row, text="Mở thư mục", command=self._open_out_dir).pack(side="left", padx=(6, 0))
+
+        act_row = ttk.Frame(frame)
+        act_row.pack(fill="x", pady=(0, 6))
+        self.bar = ttk.Progressbar(act_row, mode="determinate")
+        self.bar.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        self.start_btn = ttk.Button(act_row, text="Bắt đầu", command=self._start)
+        self.start_btn.pack(side="left")
+        self.cancel_btn = ttk.Button(act_row, text="Hủy", command=self._cancel, state="disabled")
+        self.cancel_btn.pack(side="left", padx=(6, 0))
+
+        ttk.Label(frame, textvariable=self.status_var).pack(anchor="w")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_clean_change(self, _event: Any = None) -> None:
+        key = CLEAN_LABEL_TO_KEY.get(self.clean_var.get(), "off")
+        self.desc_var.set(CLEAN_DESCRIPTIONS.get(key, ""))
+
+    def _on_close(self) -> None:
+        if self._running:
+            self._cancel()
+        self.destroy()
+
+    def _add_paths(self, paths: Iterable[Path]) -> None:
+        try:
+            for p in collect_audio_files(paths):
+                if p not in self.files:
+                    self.files.append(p)
+                    self.listbox.insert("end", str(p))
+        except Exception as exc:
+            messagebox.showerror("Lỗi", str(exc))
+
+    def _add_files(self) -> None:
+        exts = " ".join(f"*{e}" for e in sorted(SUPPORTED_EXTENSIONS))
+        names = filedialog.askopenfilenames(filetypes=(("Audio", exts), ("Tất cả tệp", "*.*")))
+        if names:
+            self._add_paths(Path(n) for n in names)
+
+    def _add_folder(self) -> None:
+        folder = filedialog.askdirectory()
+        if folder:
+            self._add_paths([Path(folder)])
+
+    def _clear(self) -> None:
+        if self._running:
+            return
+        self.files.clear()
+        self.listbox.delete(0, "end")
+
+    def _browse_out(self) -> None:
+        folder = filedialog.askdirectory()
+        if folder:
+            self.output_var.set(folder)
+
+    def _open_out_dir(self) -> None:
+        raw = self.output_var.get().strip()
+        target = Path(raw).expanduser().resolve() if raw else self._last_output_dir
+        if not target and self.files:
+            target = self.files[0].parent
+        if target and target.exists():
+            if os.name == "nt":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+        else:
+            messagebox.showinfo("Thông tin", "Chưa có thư mục kết quả hợp lệ.")
+
+    def _cancel(self) -> None:
+        self._cancel_event.set()
+        self.status_var.set("Đang hủy tiến trình FFmpeg...")
+        with self._proc_lock:
+            for proc in list(self._active_procs):
+                _kill_process_tree(proc)
+
+    def _start(self) -> None:
+        if self._running:
+            return
+        if not self.files:
+            messagebox.showinfo("Thông tin", "Hãy thêm tệp âm thanh trước.")
+            return
+        rate_str = self.rate_var.get()
+        rate = None if rate_str == "Giữ nguyên" else int(rate_str.split()[0])
+        clean = CLEAN_LABEL_TO_KEY.get(self.clean_var.get(), "off")
+        fmt = FORMAT_LABEL_TO_KEY.get(self.format_var.get(), "flac16")
+        out_dir = Path(self.output_var.get().strip()) if self.output_var.get().strip() else None
+
+        self._cancel_event.clear()
+        self._running = True
+        self.bar.configure(maximum=len(self.files) * 100, value=0)
+        self.start_btn.configure(state="disabled")
+        self.cancel_btn.configure(state="normal")
+        self.status_var.set(f"Đang phân tích & chuẩn bị {len(self.files)} tệp...")
+        threading.Thread(
+            target=self._worker,
+            args=(list(self.files), out_dir, rate, self.overwrite_var.get(), clean, self.normalize_var.get(), fmt),
+            daemon=True,
+        ).start()
+
+    def _worker(
+        self,
+        files: list[Path],
+        out_dir: Path | None,
+        rate: int | None,
+        overwrite: bool,
+        clean: str,
+        normalize: bool,
+        fmt: str,
+    ) -> None:
+        ok, skip, total_bytes, err = 0, 0, 0, []
+        total = len(files)
+        batch_start = time.monotonic()
+        progress_map: dict[int, float] = {i: 0.0 for i in range(total)}
+        prog_lock = threading.Lock()
+        last_ui = [0.0]
+
+        def run_one(idx: int, src: Path) -> Path | None:
+            def on_prog(pct: float, speed: str) -> None:
+                with prog_lock:
+                    progress_map[idx] = pct
+                    overall = sum(progress_map.values())
+                now = time.monotonic()
+                if now - last_ui[0] >= 0.2:
+                    last_ui[0] = now
+                    sp = f" ({speed})" if speed else ""
+                    frac = overall / (total * 100.0)
+                    eta_str = ""
+                    if frac >= 0.02:
+                        elapsed = now - batch_start
+                        eta_sec = elapsed * (1.0 - frac) / frac
+                        eta_str = f" | còn {_format_eta(eta_sec)}"
+                    self.after(0, lambda v=overall: self.bar.configure(value=v))
+                    self.after(
+                        0,
+                        lambda m=f"Đang xử lý [{idx + 1}/{total}] {src.name} — {pct:.0f}%{sp}{eta_str}": self.status_var.set(m),
+                    )
+
+            return upsample_to_flac(
+                src, out_dir, rate, overwrite, clean, normalize, None, fmt,
+                cancel_event=self._cancel_event,
+                proc_registry=self._active_procs,
+                proc_lock=self._proc_lock,
+                progress_cb=on_prog,
+            )
+
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            futs = {pool.submit(run_one, i, p): (i, p) for i, p in enumerate(files)}
+            for fut in as_completed(futs):
+                idx, src = futs[fut]
+                try:
+                    dest = fut.result()
+                    if dest is None:
+                        skip += 1
+                    else:
+                        ok += 1
+                        total_bytes += dest.stat().st_size
+                        self._last_output_dir = dest.parent
+                except InterruptedError:
+                    skip += 1
+                except Exception as exc:
+                    err.append(f"{src.name}: {exc}")
+                with prog_lock:
+                    progress_map[idx] = 100.0
+                    overall = sum(progress_map.values())
+                self.after(0, lambda v=overall: self.bar.configure(value=v))
+
+        total_mb = total_bytes / (1024 * 1024)
+        total_sec = time.monotonic() - batch_start
+        prefix = "Đã hủy. " if self._cancel_event.is_set() else ""
+        summary = f"{prefix}Hoàn tất trong {total_sec:.1f}s: {ok} thành công ({total_mb:.1f} MB), {skip} bỏ qua, {len(err)} lỗi."
+        detail = summary if not err else summary + "\n\n" + "\n".join(err[:6])
+
+        def finish() -> None:
+            self._running = False
+            self.status_var.set(summary)
+            self.start_btn.configure(state="normal")
+            self.cancel_btn.configure(state="disabled")
+            messagebox.showinfo("Kết quả", detail)
+
+        self.after(0, finish)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Upsample, phục chế AI và chuẩn hóa âm thanh gọn nhẹ.")
+    parser.add_argument("inputs", nargs="*", type=Path, help="Tệp hoặc thư mục nguồn (bỏ trống để mở GUI)")
+    parser.add_argument(
+        "--format",
+        dest="output_format",
+        choices=tuple(OUTPUT_FORMATS.keys()),
+        default="flac16",
+        help="Định dạng đầu ra (mặc định: flac16 nhẹ ~45%% so với 24-bit)",
+    )
+    parser.add_argument("--rate", type=int, default=48000, help="Sample rate đích (mặc định: 48000, 0 = giữ nguyên)")
+    parser.add_argument(
+        "--clean",
+        choices=tuple(CLEAN_PRESETS.keys()),
+        default="off",
+        help="Chế độ xử lý (off/auto/stem_pro/restore_pro/ai/deep/ai_sr/dj/master/music/enhance/hiss/voice/vinyl)",
+    )
+    parser.add_argument("--normalize", action="store_true", help="Chuẩn hóa âm lượng tuyến tính (-14 LUFS)")
+    parser.add_argument("-o", "--output-dir", type=Path, help="Thư mục xuất (mặc định cạnh tệp nguồn)")
+    parser.add_argument("--overwrite", action="store_true", help="Ghi đè tệp đích nếu đã tồn tại")
+    parser.add_argument("--gui", action="store_true", help="Mở giao diện đồ họa")
+    args = parser.parse_args()
+
+    if args.gui or not args.inputs:
+        UpsampleApp().mainloop()
+        return 0
+
+    try:
+        files = collect_audio_files(args.inputs)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        parser.exit(1, f"Lỗi: {exc}\n")
+
+    if not files:
+        parser.exit(1, "Lỗi: Không tìm thấy tệp âm thanh hợp lệ.\n")
+
+    ok, skip, err = 0, 0, 0
+    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        def run_one(p: Path) -> tuple[Path | None, list[str]]:
+            notes: list[str] = []
+            dest = upsample_to_flac(
+                p, args.output_dir, args.rate, args.overwrite, args.clean, args.normalize, notes, args.output_format
+            )
+            return dest, notes
+
+        futs = {pool.submit(run_one, p): p for p in files}
+        for fut in as_completed(futs):
+            src = futs[fut]
+            try:
+                dest, notes = fut.result()
+                if dest is None:
+                    skip += 1
+                    print(f"BỎ QUA [{src.name}]: không cần xử lý")
+                else:
+                    ok += 1
+                    size_mb = dest.stat().st_size / (1024 * 1024)
+                    suffix = f" | {notes[0]}" if notes else ""
+                    print(f"OK [{src.name}] -> {dest} ({size_mb:.2f} MB{suffix})")
+            except Exception as exc:
+                err += 1
+                print(f"LỖI [{src}]: {exc}", file=sys.stderr)
+
+    print(f"Hoàn tất: {ok} thành công, {skip} bỏ qua, {err} lỗi.")
+    return 1 if err else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

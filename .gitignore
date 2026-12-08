@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+dist/
+build/
+release/
+temp_*/
+
+# Large AI models (distributed via GitHub Releases models.zip)
+models/*.onnx
+models/*.rnnn
+
+# Sample/output audio files
+*.mp3
+*.flac
+*.wav
+*.m4a
+*.opus
