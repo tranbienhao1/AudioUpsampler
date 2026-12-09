@@ -837,6 +837,7 @@ def upsample_to_flac(
     export_stems: bool = False,
     ai_shifts: int = 1,
     reference: Path | None = None,
+    package_rar: bool = False,
 ) -> Path | None:
     """Upsample, restore with AI/adaptive DSP, and/or normalize audio. Returns None if skipped."""
     if cancel_event and cancel_event.is_set():
@@ -1471,7 +1472,9 @@ def upsample_to_flac(
                 and duration_sec <= 900.0
                 and ai_sr.is_apbwe_available()
             )
-            apbwe_pcm: Any = None
+            apbwe_gpu_ready: threading.Event | None = None
+            apbwe_ex: ThreadPoolExecutor | None = None
+            apbwe_fut: Any = None
 
             def _on_auto_ai(pct: float, sp: str) -> None:
                 if progress_cb:
@@ -1490,12 +1493,25 @@ def upsample_to_flac(
                     if progress_cb:
                         progress_cb(pct * 0.45, sp)
 
-                apbwe_dec_ex = ThreadPoolExecutor(max_workers=1) if need_apbwe_auto else None
-                apbwe_dec_fut = (
-                    apbwe_dec_ex.submit(ai_sr._decode_apbwe_48k_f32, source, channels)
-                    if apbwe_dec_ex is not None
-                    else None
-                )
+                if need_apbwe_auto:
+                    sr_wav_path = Path(temp_ctx.name) / "apbwe_48k.wav"
+                    apbwe_gpu_ready = threading.Event()
+                    apbwe_ex = ThreadPoolExecutor(max_workers=1)
+
+                    def _on_apbwe_bg(pct: float, sp: str) -> None:
+                        if apbwe_gpu_ready is not None and apbwe_gpu_ready.is_set():
+                            _on_auto_ai(pct, sp)
+
+                    apbwe_fut = apbwe_ex.submit(
+                        ai_sr.run_apbwe,
+                        source,
+                        sr_wav_path,
+                        channels=channels,
+                        cancel_event=cancel_event,
+                        progress_cb=_on_apbwe_bg,
+                        gpu_ready_event=apbwe_gpu_ready,
+                    )
+
                 try:
                     v_out, i_out = ai_stem.separate_stems(
                         source,
@@ -1505,11 +1521,21 @@ def upsample_to_flac(
                         cancel_event=cancel_event,
                         progress_cb=_on_auto_stem,
                     )
+                except Exception:
+                    if apbwe_gpu_ready is not None:
+                        apbwe_gpu_ready.set()
+                    if apbwe_fut is not None:
+                        try:
+                            apbwe_fut.result()
+                        except Exception:
+                            pass
+                    if apbwe_ex is not None:
+                        apbwe_ex.shutdown(wait=True)
+                        apbwe_ex = None
+                    raise
                 finally:
-                    if apbwe_dec_ex is not None:
-                        apbwe_dec_ex.shutdown(wait=True)
-                if apbwe_dec_fut is not None:
-                    apbwe_pcm = apbwe_dec_fut.result()
+                    if apbwe_gpu_ready is not None:
+                        apbwe_gpu_ready.set()
                 stem_paths = (v_out, i_out)
                 auto_musical_stem = True
 
@@ -1533,17 +1559,24 @@ def upsample_to_flac(
 
             if not auto_neural_used:
                 if need_apbwe_auto:
-                    if temp_ctx is None:
-                        temp_ctx = tempfile.TemporaryDirectory(prefix="autoapbwe_")
-                    sr_wav_path = Path(temp_ctx.name) / "apbwe_48k.wav"
-                    ai_sr.run_apbwe(
-                        source,
-                        sr_wav_path,
-                        channels=channels,
-                        cancel_event=cancel_event,
-                        progress_cb=_on_auto_ai,
-                        pcm_override=apbwe_pcm,
-                    )
+                    if apbwe_fut is not None:
+                        try:
+                            apbwe_fut.result()
+                        finally:
+                            if apbwe_ex is not None:
+                                apbwe_ex.shutdown(wait=True)
+                                apbwe_ex = None
+                    else:
+                        if temp_ctx is None:
+                            temp_ctx = tempfile.TemporaryDirectory(prefix="autoapbwe_")
+                        sr_wav_path = Path(temp_ctx.name) / "apbwe_48k.wav"
+                        ai_sr.run_apbwe(
+                            source,
+                            sr_wav_path,
+                            channels=channels,
+                            cancel_event=cancel_event,
+                            progress_cb=_on_auto_ai,
+                        )
                     sr_is_apbwe = True
                     auto_neural_full = source_rate <= 24000
                     auto_neural_used = auto_neural_full
@@ -2196,15 +2229,23 @@ def upsample_to_flac(
             cmd += ["-ar", "48000"]
 
         if output_format == "flac16":
-            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s16"]
+            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s16"]
         elif output_format == "flac24":
-            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif output_format == "m4a":
             cmd += ["-c:a", "aac", "-b:a", "256k"]
         elif output_format == "opus":
             cmd += ["-c:a", "libopus", "-b:a", "192k", "-vbr", "on", "-compression_level", "10"]
 
         cmd.append(str(dest))
+
+        lrc_ex: ThreadPoolExecutor | None = None
+        lrc_fut: Any = None
+        if package_rar:
+            import lrc_packager
+
+            lrc_ex = ThreadPoolExecutor(max_workers=1)
+            lrc_fut = lrc_ex.submit(lrc_packager.prefetch_track_lyrics, source)
 
         proc = subprocess.Popen(
             cmd,
@@ -2285,6 +2326,30 @@ def upsample_to_flac(
                     target_rate,
                     overwrite=overwrite,
                 )
+        if package_rar:
+            import lrc_packager
+
+            if progress_cb:
+                progress_cb(98.0, "lyric + RAR")
+            prefetched = None
+            if lrc_fut is not None:
+                try:
+                    prefetched = lrc_fut.result()
+                except Exception:
+                    prefetched = None
+            if lrc_ex is not None:
+                lrc_ex.shutdown(wait=False)
+            rar_path, pkg_note = lrc_packager.package_track_to_rar(
+                dest, dest.parent, source_path=source, overwrite=overwrite, prefetched=prefetched
+            )
+            if info_out is not None:
+                if info_out:
+                    info_out[0] = f"{info_out[0]}, {pkg_note}"
+                else:
+                    info_out.append(pkg_note)
+            return rar_path
+        elif lrc_ex is not None:
+            lrc_ex.shutdown(wait=False)
         return dest
     finally:
         if temp_ctx is not None:
@@ -2355,9 +2420,9 @@ def _export_stem_files(
         if target_rate:
             cmd += ["-ar", str(target_rate)]
         if output_format == "flac16":
-            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s16"]
+            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s16"]
         elif output_format == "flac24":
-            cmd += ["-c:a", "flac", "-compression_level", "3", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif output_format == "m4a":
             cmd += ["-c:a", "aac", "-b:a", "256k"]
         elif output_format == "opus":
@@ -2425,11 +2490,12 @@ class UpsampleApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Audio Upsampler & Phục chế AI")
-        self.geometry("730x490")
-        self.minsize(650, 420)
+        self.geometry("760x610")
+        self.minsize(680, 530)
 
         self.entries: list[tuple[Path, Path | None]] = []
         self.files: list[Path] = []
+        self.yt_count_var = tk.StringVar(value="0 link")
         self.output_var = tk.StringVar()
         self.rate_var = tk.StringVar(value="48000 Hz")
         self.format_var = tk.StringVar(value=OUTPUT_FORMATS["flac16"]["label"])
@@ -2440,9 +2506,10 @@ class UpsampleApp(tk.Tk):
         self.resume_var = tk.BooleanVar(value=True)
         self.export_stems_var = tk.BooleanVar(value=False)
         self.ai_shifts_var = tk.BooleanVar(value=False)
+        self.package_rar_var = tk.BooleanVar(value=True)
         self.ref_var = tk.StringVar()
         self.desc_var = tk.StringVar(value=CLEAN_DESCRIPTIONS["auto"])
-        self.status_var = tk.StringVar(value="Kéo-thả tệp/thư mục vào cửa sổ hoặc bấm Thêm tệp rồi bấm Bắt đầu.")
+        self.status_var = tk.StringVar(value="Kéo-thả tệp/thư mục, thêm tệp hoặc dán link YouTube rồi bấm Bắt đầu.")
 
         self._running = False
         self._last_output_dir: Path | None = None
@@ -2464,6 +2531,31 @@ class UpsampleApp(tk.Tk):
         ttk.Button(btn_row, text="Thêm tệp...", command=self._add_files).pack(side="left")
         ttk.Button(btn_row, text="Thêm thư mục...", command=self._add_folder).pack(side="left", padx=6)
         ttk.Button(btn_row, text="Xóa danh sách", command=self._clear).pack(side="left")
+
+        yt_frame = ttk.Frame(frame)
+        yt_frame.pack(fill="x", pady=(0, 8))
+        yt_hdr = ttk.Frame(yt_frame)
+        yt_hdr.pack(fill="x", pady=(0, 3))
+        ttk.Label(yt_hdr, text="Link YouTube (dán nhiều link, mỗi dòng 1 link):").pack(side="left")
+        ttk.Label(yt_hdr, textvariable=self.yt_count_var, foreground="#1a6e38", font=("Segoe UI", 9, "bold")).pack(side="right")
+
+        yt_body = ttk.Frame(yt_frame)
+        yt_body.pack(fill="x")
+        yt_text_wrap = ttk.Frame(yt_body)
+        yt_text_wrap.pack(side="left", fill="both", expand=True)
+        self.yt_text = tk.Text(yt_text_wrap, height=3, wrap="none")
+        yt_sb = ttk.Scrollbar(yt_text_wrap, orient="vertical", command=self.yt_text.yview)
+        self.yt_text.configure(yscrollcommand=yt_sb.set)
+        self.yt_text.pack(side="left", fill="both", expand=True)
+        yt_sb.pack(side="right", fill="y")
+        self.yt_text.bind("<KeyRelease>", self._update_yt_count)
+        self.yt_text.bind("<<Paste>>", lambda _e: self.after(10, self._update_yt_count))
+
+        yt_btns = ttk.Frame(yt_body)
+        yt_btns.pack(side="left", padx=(8, 0), fill="y")
+        self.yt_load_btn = ttk.Button(yt_btns, text="Nạp file .txt...", command=self._load_yt_file)
+        self.yt_load_btn.pack(fill="x", pady=(0, 3))
+        ttk.Button(yt_btns, text="Xóa link", command=self._clear_yt).pack(fill="x")
 
         self.listbox = tk.Listbox(frame, height=10, selectmode=tk.EXTENDED)
         self.listbox.pack(fill="both", expand=True)
@@ -2506,6 +2598,14 @@ class UpsampleApp(tk.Tk):
         ttk.Checkbutton(
             opt_row_batch, text="AI siêu nét (2x Shift)", variable=self.ai_shifts_var
         ).pack(side="left", padx=(14, 0))
+
+        opt_row_rar = ttk.Frame(frame)
+        opt_row_rar.pack(fill="x", pady=(0, 4))
+        ttk.Checkbutton(
+            opt_row_rar,
+            text="Đóng gói .RAR (<Tên bài> - <Ca sĩ chính>.rar chứa Nhạc + Lyric .lrc + Cover)",
+            variable=self.package_rar_var,
+        ).pack(side="left")
 
         out_row = ttk.Frame(frame)
         out_row.pack(fill="x", pady=(4, 4))
@@ -2678,43 +2778,304 @@ class UpsampleApp(tk.Tk):
             for proc in list(self._active_procs):
                 _kill_process_tree(proc)
 
-    def _start(self) -> None:
-        if self._running:
-            return
-        if not self.files:
-            messagebox.showinfo("Thông tin", "Hãy thêm tệp âm thanh trước.")
-            return
+    def _collect_gui_settings(self) -> tuple[Path | None, int | None, bool, str, bool, str, bool, bool, bool, int, Path | None, bool]:
+        """Collect current GUI encoding, cleanup, output, and reference settings."""
         rate_str = self.rate_var.get()
         rate = None if rate_str == "Giữ nguyên" else int(rate_str.split()[0])
         clean = CLEAN_LABEL_TO_KEY.get(self.clean_var.get(), "off")
         fmt = FORMAT_LABEL_TO_KEY.get(self.format_var.get(), "flac16")
         out_dir = Path(self.output_var.get().strip()) if self.output_var.get().strip() else None
         ref_path = Path(self.ref_var.get().strip()) if self.ref_var.get().strip() else None
+        return (
+            out_dir,
+            rate,
+            self.overwrite_var.get(),
+            clean,
+            self.normalize_var.get(),
+            fmt,
+            self.keep_tree_var.get(),
+            self.resume_var.get(),
+            self.export_stems_var.get(),
+            2 if self.ai_shifts_var.get() else 1,
+            ref_path,
+            self.package_rar_var.get(),
+        )
+
+    def _get_yt_raw(self) -> str:
+        return self.yt_text.get("1.0", "end-1c")
+
+    def _update_yt_count(self, _event: Any = None) -> None:
+        import yt_download
+
+        valid, invalid = yt_download.parse_youtube_urls(self._get_yt_raw())
+        if invalid:
+            self.yt_count_var.set(f"{len(valid)} link ({len(invalid)} lỗi)")
+        else:
+            self.yt_count_var.set(f"{len(valid)} link")
+
+    def _clear_yt(self) -> None:
+        if self._running:
+            return
+        self.yt_text.delete("1.0", "end")
+        self.yt_count_var.set("0 link")
+
+    def _load_yt_file(self) -> None:
+        if self._running:
+            return
+        name = filedialog.askopenfilename(filetypes=(("Text files", "*.txt"), ("Tất cả tệp", "*.*")))
+        if not name:
+            return
+        import yt_download
+
+        valid, invalid = yt_download.load_youtube_urls_from_file(Path(name))
+        if not valid and not invalid:
+            messagebox.showinfo("Thông tin", "Tệp không có link YouTube nào.")
+            return
+        cur, _ = yt_download.parse_youtube_urls(self._get_yt_raw())
+        merged = list(dict.fromkeys([*cur, *valid]))
+        self.yt_text.delete("1.0", "end")
+        if merged:
+            self.yt_text.insert("1.0", "\n".join(merged))
+        self._update_yt_count()
+
+    def _start(self) -> None:
+        if self._running:
+            return
+        raw_yt = self._get_yt_raw().strip()
+        if not self.files and not raw_yt:
+            messagebox.showinfo("Thông tin", "Hãy thêm tệp âm thanh hoặc dán link YouTube trước.")
+            return
+
+        yt_urls: list[str] = []
+        yt_invalid: list[str] = []
+        if raw_yt:
+            import yt_download
+
+            yt_urls, yt_invalid = yt_download.parse_youtube_urls(raw_yt)
+            if not yt_urls and not self.files:
+                messagebox.showerror(
+                    "Lỗi",
+                    "Không tìm thấy link YouTube hợp lệ nào (hỗ trợ youtube.com, music.youtube.com, youtu.be).",
+                )
+                return
+
+        (
+            out_dir, rate, overwrite, clean, normalize, fmt,
+            keep_tree, resume, export_stems, ai_shifts, ref_path, package_rar,
+        ) = self._collect_gui_settings()
 
         self._cancel_event.clear()
         self._running = True
-        self.bar.configure(maximum=len(self.files) * 100, value=0)
         self.start_btn.configure(state="disabled")
+        self.yt_load_btn.configure(state="disabled")
         self.cancel_btn.configure(state="normal")
+
+        if not self.files:
+            target_dir = out_dir.expanduser().resolve() if out_dir is not None else (Path.home() / "Downloads" / "AudioUpsampler_YT")
+            self.bar.configure(maximum=len(yt_urls) * 100, value=0)
+            skip_note = f" (bỏ qua {len(yt_invalid)} dòng lỗi)" if yt_invalid else ""
+            self.status_var.set(f"Đang xử lý {len(yt_urls)} link YouTube{skip_note}...")
+            threading.Thread(
+                target=self._youtube_worker,
+                args=(yt_urls, yt_invalid, target_dir, rate, overwrite, clean, normalize, fmt, resume, export_stems, ai_shifts, ref_path, package_rar),
+                daemon=True,
+            ).start()
+            return
+
+        yt_after = (yt_urls, yt_invalid) if yt_urls else None
+        self.bar.configure(maximum=len(self.files) * 100, value=0)
         self.status_var.set(f"Đang phân tích & chuẩn bị {len(self.files)} tệp...")
         threading.Thread(
             target=self._worker,
             args=(
-                list(self.entries),
-                out_dir,
-                rate,
-                self.overwrite_var.get(),
-                clean,
-                self.normalize_var.get(),
-                fmt,
-                self.keep_tree_var.get(),
-                self.resume_var.get(),
-                self.export_stems_var.get(),
-                2 if self.ai_shifts_var.get() else 1,
-                ref_path,
+                list(self.entries), out_dir, rate, overwrite, clean,
+                normalize, fmt, keep_tree, resume, export_stems, ai_shifts, ref_path, package_rar, yt_after,
             ),
             daemon=True,
         ).start()
+
+    def _youtube_worker(
+        self,
+        urls: list[str],
+        invalid_lines: list[str],
+        target_dir: Path,
+        rate: int | None,
+        overwrite: bool,
+        clean: str,
+        normalize: bool,
+        fmt: str,
+        resume: bool,
+        export_stems: bool,
+        ai_shifts: int,
+        ref_path: Path | None,
+        package_rar: bool,
+        local_summary: str | None = None,
+    ) -> None:
+        import yt_download
+
+        ok, skip, dl_count = 0, 0, 0
+        ok_lines: list[str] = []
+        skip_lines: list[str] = [f"LINK KHÔNG HỢP LỆ: {x}" for x in invalid_lines]
+        err: list[str] = []
+        failed_urls: list[str] = []
+        total_urls = len(urls)
+        t0 = time.monotonic()
+
+        yt_tmp_ctx = tempfile.TemporaryDirectory(prefix="yt_dl_") if package_rar else None
+        dl_dir = Path(yt_tmp_ctx.name) if yt_tmp_ctx is not None else target_dir
+        prefetch_ex = ThreadPoolExecutor(max_workers=1) if total_urls >= 2 else None
+        next_dl_fut: Any = None
+        try:
+            for u_idx, url in enumerate(urls):
+                if self._cancel_event.is_set():
+                    if next_dl_fut is not None:
+                        try:
+                            next_dl_fut.result()
+                        except Exception:
+                            pass
+                        next_dl_fut = None
+                    skip += 1
+                    skip_lines.append(f"HỦY: {url}")
+                    continue
+
+                base_val = u_idx * 100.0
+
+                def _eta_suffix(overall: float) -> str:
+                    frac = overall / (total_urls * 100.0)
+                    if frac < 0.02:
+                        return ""
+                    elapsed = time.monotonic() - t0
+                    return f" | còn {_format_eta(elapsed * (1.0 - frac) / frac)}"
+
+                def on_dl(pct: float, stage: str, idx: int = u_idx, bv: float = base_val) -> None:
+                    overall = bv + min(30.0, pct * 0.30)
+                    eta = _eta_suffix(overall)
+                    self.after(0, lambda v=overall: self.bar.configure(value=v))
+                    self.after(
+                        0,
+                        lambda m=f"[{idx + 1}/{total_urls}] Đang {stage} — {pct:.0f}%{eta}": self.status_var.set(m),
+                    )
+
+                try:
+                    if next_dl_fut is not None:
+                        downloaded = next_dl_fut.result()
+                        next_dl_fut = None
+                    else:
+                        downloaded = yt_download.download_youtube_mp3(
+                            url,
+                            dl_dir,
+                            progress_cb=on_dl,
+                            cancel_event=self._cancel_event,
+                            proc_registry=self._active_procs,
+                            proc_lock=self._proc_lock,
+                        )
+                    if (
+                        prefetch_ex is not None
+                        and u_idx + 1 < total_urls
+                        and not self._cancel_event.is_set()
+                    ):
+                        next_dl_fut = prefetch_ex.submit(
+                            yt_download.download_youtube_mp3,
+                            urls[u_idx + 1],
+                            dl_dir,
+                            progress_cb=None,
+                            cancel_event=self._cancel_event,
+                            proc_registry=self._active_procs,
+                            proc_lock=self._proc_lock,
+                        )
+                    dl_count += len(downloaded)
+                    self._last_output_dir = target_dir
+                    if not package_rar:
+                        self.after(0, lambda ps=list(downloaded): self._add_paths(ps))
+                    n_dl = len(downloaded)
+                    for m_idx, mp3_path in enumerate(downloaded):
+                        if self._cancel_event.is_set():
+                            raise InterruptedError("Đã hủy.")
+
+                        def on_up(
+                            pct: float,
+                            speed: str,
+                            uidx: int = u_idx,
+                            bv: float = base_val,
+                            mi: int = m_idx,
+                            ntot: int = n_dl,
+                            name: str = mp3_path.name,
+                        ) -> None:
+                            overall = bv + 30.0 + ((mi + pct / 100.0) / ntot) * 70.0
+                            sp = f" ({speed})" if speed else ""
+                            eta = _eta_suffix(overall)
+                            self.after(0, lambda v=overall: self.bar.configure(value=v))
+                            self.after(
+                                0,
+                                lambda m=f"[{uidx + 1}/{total_urls}] Upsample {name} — {pct:.0f}%{sp}{eta}": self.status_var.set(m),
+                            )
+
+                        notes: list[str] = []
+                        dest = upsample_to_flac(
+                            mp3_path, target_dir, rate, overwrite, clean, normalize, notes, fmt,
+                            cancel_event=self._cancel_event,
+                            proc_registry=self._active_procs,
+                            proc_lock=self._proc_lock,
+                            progress_cb=on_up,
+                            skip_existing=resume,
+                            export_stems=export_stems,
+                            ai_shifts=ai_shifts,
+                            reference=ref_path,
+                            package_rar=package_rar,
+                        )
+                        if dest is None:
+                            skip += 1
+                            skip_lines.append(f"BỎ QUA: {mp3_path.name}")
+                        else:
+                            ok += 1
+                            sz_mb = dest.stat().st_size / 1048576
+                            ok_lines.append(f"OK: {mp3_path.name} -> {dest} ({sz_mb:.2f} MB)")
+                except InterruptedError:
+                    skip += 1
+                    skip_lines.append(f"HỦY: {url}")
+                except Exception as exc:
+                    err.append(f"{url}: {exc}")
+                    failed_urls.append(url)
+                self.after(0, lambda v=(u_idx + 1) * 100.0: self.bar.configure(value=v))
+        finally:
+            if prefetch_ex is not None:
+                prefetch_ex.shutdown(wait=True)
+            if yt_tmp_ctx is not None:
+                yt_tmp_ctx.cleanup()
+
+        elapsed = time.monotonic() - t0
+        summary = (
+            f"{'Đã hủy. ' if self._cancel_event.is_set() else ''}"
+            f"Xong trong {elapsed:.1f}s ({total_urls} link): tải {dl_count} MP3, upsample {ok} thành công, {skip} bỏ qua, {len(err)} lỗi."
+        )
+        if total_urls >= 2 and target_dir.exists():
+            rpt = _write_batch_report(target_dir, summary, ok_lines, skip_lines, err)
+            summary += f"\nBáo cáo: {rpt}"
+        detail = summary
+        if ok_lines:
+            detail += "\n\n" + "\n".join(ok_lines[:6])
+        if err:
+            detail += "\n\nLỗi:\n" + "\n".join(err[:6])
+
+        if local_summary:
+            detail = f"Tệp cục bộ:\n{local_summary}\n\nYouTube:\n{detail}"
+        dialog_title = "Kết quả" if local_summary else "Kết quả YouTube"
+
+        def finish_yt() -> None:
+            self._running = False
+            self.status_var.set(summary)
+            self.start_btn.configure(state="normal")
+            self.yt_load_btn.configure(state="normal")
+            self.cancel_btn.configure(state="disabled")
+            if not failed_urls and ok > 0:
+                self.yt_text.delete("1.0", "end")
+            elif failed_urls:
+                self.yt_text.delete("1.0", "end")
+                self.yt_text.insert("1.0", "\n".join(failed_urls))
+            self._update_yt_count()
+            messagebox.showinfo(dialog_title, detail)
+
+        self.after(0, finish_yt)
 
     def _worker(
         self,
@@ -2730,6 +3091,8 @@ class UpsampleApp(tk.Tk):
         export_stems: bool,
         ai_shifts: int,
         ref_path: Path | None,
+        package_rar: bool,
+        yt_after: tuple[list[str], list[str]] | None = None,
     ) -> None:
         ok, skip, total_bytes = 0, 0, 0
         ok_lines: list[str] = []
@@ -2774,6 +3137,7 @@ class UpsampleApp(tk.Tk):
                 export_stems=export_stems,
                 ai_shifts=ai_shifts,
                 reference=ref_path,
+                package_rar=package_rar,
             )
             return dest, notes
 
@@ -2811,12 +3175,29 @@ class UpsampleApp(tk.Tk):
         if total >= 2 and report_dir is not None and report_dir.exists():
             rpt = _write_batch_report(report_dir, summary, ok_lines, skip_lines, err)
             summary += f"\nBáo cáo: {rpt}"
+        if yt_after is not None and not self._cancel_event.is_set():
+            yt_urls, yt_invalid = yt_after
+            target_dir = out_dir.expanduser().resolve() if out_dir is not None else (Path.home() / "Downloads" / "AudioUpsampler_YT")
+            self.after(0, lambda n=len(yt_urls): self.bar.configure(maximum=n * 100, value=0))
+            skip_note = f" (bỏ qua {len(yt_invalid)} dòng lỗi)" if yt_invalid else ""
+            self.after(
+                0,
+                lambda m=f"Đang xử lý {len(yt_urls)} link YouTube{skip_note}...": self.status_var.set(m),
+            )
+            self._youtube_worker(
+                yt_urls, yt_invalid, target_dir, rate, overwrite, clean,
+                normalize, fmt, resume, export_stems, ai_shifts, ref_path, package_rar,
+                local_summary=summary,
+            )
+            return
+
         detail = summary if not err else summary + "\n\n" + "\n".join(err[:6])
 
         def finish() -> None:
             self._running = False
             self.status_var.set(summary)
             self.start_btn.configure(state="normal")
+            self.yt_load_btn.configure(state="normal")
             self.cancel_btn.configure(state="disabled")
             messagebox.showinfo("Kết quả", detail)
 
@@ -2825,7 +3206,9 @@ class UpsampleApp(tk.Tk):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Upsample, phục chế AI và chuẩn hóa âm thanh gọn nhẹ.")
-    parser.add_argument("inputs", nargs="*", type=Path, help="Tệp hoặc thư mục nguồn (bỏ trống để mở GUI)")
+    parser.add_argument("inputs", nargs="*", type=str, help="Tệp, thư mục nguồn hoặc link YouTube (bỏ trống để mở GUI)")
+    parser.add_argument("--youtube", action="append", default=None, help="Link YouTube cần tải MP3 (kèm ảnh bìa) rồi tự upsample")
+    parser.add_argument("--youtube-file", type=Path, help="Tệp .txt chứa danh sách link YouTube (mỗi dòng 1 link)")
     parser.add_argument(
         "--format",
         dest="output_format",
@@ -2860,64 +3243,116 @@ def main() -> int:
     )
     parser.add_argument("--report", action="store_true", help="Xuất báo cáo batch_report.txt")
     parser.add_argument("--reference", type=Path, help="Tệp nhạc mẫu chuẩn để khớp phổ EQ & không gian (MatchRef)")
+    parser.add_argument(
+        "--package-rar",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Đóng gói đầu ra thành tệp .rar (<Tên bài> - <Ca sĩ chính>.rar chứa Nhạc + Lyric + Cover, mặc định: bật)",
+    )
     parser.add_argument("--gui", action="store_true", help="Mở giao diện đồ họa")
     args = parser.parse_args()
 
-    if args.gui or not args.inputs:
+    if args.gui or (not args.inputs and not args.youtube and not args.youtube_file):
         UpsampleApp().mainloop()
         return 0
 
-    try:
-        entries = collect_audio_entries(args.inputs)
-    except (FileNotFoundError, ValueError, OSError) as exc:
-        parser.exit(1, f"Lỗi: {exc}\n")
+    import yt_download
 
-    if not entries:
-        parser.exit(1, "Lỗi: Không tìm thấy tệp âm thanh hợp lệ.\n")
+    yt_urls: list[str] = []
+    if args.youtube:
+        parsed_yt, _ = yt_download.parse_youtube_urls("\n".join(args.youtube))
+        yt_urls.extend(parsed_yt)
+    if args.youtube_file:
+        try:
+            file_yt, _ = yt_download.load_youtube_urls_from_file(args.youtube_file.expanduser().resolve())
+            yt_urls.extend(file_yt)
+        except OSError as exc:
+            parser.exit(1, f"Lỗi đọc tệp YouTube: {exc}\n")
+
+    local_inputs: list[Path] = []
+    for raw_in in args.inputs:
+        if yt_download.is_youtube_url(raw_in):
+            yt_urls.append(raw_in)
+        else:
+            local_inputs.append(Path(raw_in))
+    yt_urls = list(dict.fromkeys(yt_urls))
+
+    entries: list[tuple[Path, Path | None]] = []
+    if local_inputs:
+        try:
+            entries.extend(collect_audio_entries(local_inputs))
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            parser.exit(1, f"Lỗi: {exc}\n")
 
     ok, skip, err = 0, 0, 0
     ok_lines: list[str] = []
     skip_lines: list[str] = []
     err_lines: list[str] = []
-    with ThreadPoolExecutor(max_workers=_batch_max_workers(args.clean)) as pool:
-        def run_one(p: Path, root_dir: Path | None) -> tuple[Path | None, list[str]]:
-            notes: list[str] = []
-            target_out = _resolve_batch_output_dir(p, root_dir, args.output_dir, args.keep_tree)
-            dest = upsample_to_flac(
-                p,
-                target_out,
-                args.rate,
-                args.overwrite,
-                args.clean,
-                args.normalize,
-                notes,
-                args.output_format,
-                skip_existing=args.resume,
-                export_stems=args.export_stems,
-                ai_shifts=args.ai_shifts,
-                reference=args.reference,
-            )
-            return dest, notes
 
-        futs = {pool.submit(run_one, p, root): p for p, root in entries}
-        for fut in as_completed(futs):
-            src = futs[fut]
-            try:
-                dest, notes = fut.result()
-                if dest is None:
-                    skip += 1
-                    skip_lines.append(f"BỎ QUA: {src}")
-                    print(f"BỎ QUA [{src.name}]: đã tồn tại hoặc không cần xử lý")
-                else:
-                    ok += 1
-                    size_mb = dest.stat().st_size / (1024 * 1024)
-                    suffix = f" | {notes[0]}" if notes else ""
-                    ok_lines.append(f"OK: {src.name} -> {dest} ({size_mb:.2f} MB{suffix})")
-                    print(f"OK [{src.name}] -> {dest} ({size_mb:.2f} MB{suffix})")
-            except Exception as exc:
-                err += 1
-                err_lines.append(f"{src}: {exc}")
-                print(f"LỖI [{src}]: {exc}", file=sys.stderr)
+    yt_entries: set[Path] = set()
+    yt_tmp_ctx = tempfile.TemporaryDirectory(prefix="yt_dl_") if (yt_urls and args.package_rar) else None
+    yt_out_dir = args.output_dir.expanduser().resolve() if args.output_dir is not None else (Path.home() / "Downloads" / "AudioUpsampler_YT")
+    yt_dl_dir = Path(yt_tmp_ctx.name) if yt_tmp_ctx is not None else yt_out_dir
+
+    try:
+        if yt_urls:
+            for idx, url in enumerate(yt_urls, 1):
+                try:
+                    dl_paths = yt_download.download_youtube_mp3(url, yt_dl_dir)
+                    for mp3 in dl_paths:
+                        print(f"ĐÃ TẢI MP3 [{idx}/{len(yt_urls)}] [{mp3.name}] -> {mp3}")
+                        entries.append((mp3, None))
+                        yt_entries.add(mp3)
+                except Exception as exc:
+                    err += 1
+                    err_lines.append(f"{url}: {exc}")
+                    print(f"LỖI TẢI [{idx}/{len(yt_urls)}] [{url}]: {exc}", file=sys.stderr)
+
+        if not entries and not err:
+            parser.exit(1, "Lỗi: Không tìm thấy tệp âm thanh hợp lệ.\n")
+        with ThreadPoolExecutor(max_workers=_batch_max_workers(args.clean)) as pool:
+            def run_one(p: Path, root_dir: Path | None) -> tuple[Path | None, list[str]]:
+                notes: list[str] = []
+                target_out = yt_out_dir if p in yt_entries else _resolve_batch_output_dir(p, root_dir, args.output_dir, args.keep_tree)
+                dest = upsample_to_flac(
+                    p,
+                    target_out,
+                    args.rate,
+                    args.overwrite,
+                    args.clean,
+                    args.normalize,
+                    notes,
+                    args.output_format,
+                    skip_existing=args.resume,
+                    export_stems=args.export_stems,
+                    ai_shifts=args.ai_shifts,
+                    reference=args.reference,
+                    package_rar=args.package_rar,
+                )
+                return dest, notes
+
+            futs = {pool.submit(run_one, p, root): p for p, root in entries}
+            for fut in as_completed(futs):
+                src = futs[fut]
+                try:
+                    dest, notes = fut.result()
+                    if dest is None:
+                        skip += 1
+                        skip_lines.append(f"BỎ QUA: {src}")
+                        print(f"BỎ QUA [{src.name}]: đã tồn tại hoặc không cần xử lý")
+                    else:
+                        ok += 1
+                        size_mb = dest.stat().st_size / (1024 * 1024)
+                        suffix = f" | {notes[0]}" if notes else ""
+                        ok_lines.append(f"OK: {src.name} -> {dest} ({size_mb:.2f} MB{suffix})")
+                        print(f"OK [{src.name}] -> {dest} ({size_mb:.2f} MB{suffix})")
+                except Exception as exc:
+                    err += 1
+                    err_lines.append(f"{src}: {exc}")
+                    print(f"LỖI [{src}]: {exc}", file=sys.stderr)
+    finally:
+        if yt_tmp_ctx is not None:
+            yt_tmp_ctx.cleanup()
 
     summary = f"Hoàn tất: {ok} thành công, {skip} bỏ qua, {err} lỗi."
     print(summary)

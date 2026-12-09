@@ -7,7 +7,7 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-echo [1/3] Cai dat thu vien Python (numpy, onnxruntime-directml)...
+echo [1/3] Cai dat thu vien Python (numpy, onnxruntime-directml, yt-dlp)...
 py -m pip install --upgrade pip
 py -m pip install -r "%~dp0requirements.txt"
 if errorlevel 1 (

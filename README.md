@@ -2,7 +2,11 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.5.0)
+## Tính năng chính (v1.6.0)
+
+- **Tải & Upsample YouTube hàng loạt + Ảnh bìa 4K (`yt_download.py`, `--youtube`)**: Dán nhiều link YouTube / YouTube Music (hoặc nạp `.txt`), tự tải MP3 + nhúng ảnh bìa sắc nét 4K (`4096x4096`) và upsample tự động qua nút **Bắt đầu** duy nhất (hỗ trợ cả tệp cục bộ lẫn link YouTube trong 1 lần bấm), có prefetch tải trước link tiếp theo khi chạy hàng loạt.
+- **Tự động tải Lyric đồng bộ LRCLIB & Đóng gói `.RAR` (`lrc_packager.py`, `--rar`)**: Tích hợp tìm lời bài hát chuẩn `lrcget` (synced `.lrc` / plain fallback) và đóng gói thành `<Tên bài> - <Ca sĩ chính>.rar` chứa thư mục cùng tên gồm file nhạc + `.lrc` + `cover.jpg` (chỉ giữ mỗi file `.rar` gọn gàng).
+- **Tăng tốc AI & Pipeline (`v1.6.0`)**: Vector hóa `iSTFT`/`OLA` (MDX-Net & AP-BWE), gộp kênh stereo `batch=2` cho `AP-BWE` trên GPU DirectML, chạy nền **CPU head-start** cho `AP-BWE` trong lúc `Kim_Vocal_2` chạy trên GPU, prefetch LRCLIB song song khi mã hóa FLAC (`-compression_level 1`) và đóng gói WinRAR Store (`-m0`) giữ nguyên 100% chất lượng âm thanh.
 
 - **`Mel-Band RoFormer` (`stem_roformer`) & `Musical 4-Stem` (`musical_4stem`) + `MatchRef` (`--reference`)**: Tách vocal chuẩn phòng thu, xử lý nhạc tính 4 lớp độc lập (HTDemucs v4), và khớp phổ EQ + không gian theo bài mẫu chuẩn (`ai_matchref.py`).
 - **Mastering Thích Ứng Đa Thể Loại (`auto` v1.5.0)**: Tự nhận diện nhạc cổ điển/acoustic động lớn (`is_acoustic_dynamic`) để bảo toàn 100% độ động, tối ưu độ mở stereo/pha cho Rock/Ballad/Jazz/Hip-Hop/Bolero/Pop/EDM, tự động dò vách cắt MP3 `18–21.5 kHz` ở `48 kHz` để kích hoạt `AP-BWE`, đạt `0` clipping & True Peak `<= -1.2 dBTP`.
@@ -21,15 +25,17 @@ Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Ste
 ## Cài đặt (3 bước)
 
 1. Tải bản đóng gói sẵn **`AudioUpsampler_Share.zip`** (gọn nhẹ, kèm `NovaSR` + `FlashSR` + `KimVocal2` + `DFNet3`) hoặc **`AudioUpsampler_Pro_Full.zip`** (đầy đủ 10 mô hình AI, kèm thêm `AP-BWE 48 kHz`, `Mel-Band RoFormer`, `UVR-MDX-NET-Voc_FT`, `Reverb_HQ_By_FoxJoy`, `HTDemucs v4`) tại mục **[Releases](https://github.com/tranbienhao1/AudioUpsampler/releases)** và giải nén vào một thư mục bất kỳ.
-2. Nhấp đúp `setup.bat` (1 lần duy nhất) để cài `numpy`, `onnxruntime-directml` và kiểm tra/cài `FFmpeg` qua `winget` (yêu cầu máy đã có Python 3.10+).
+2. Nhấp đúp `setup.bat` (1 lần duy nhất) để cài `numpy`, `onnxruntime-directml`, `yt-dlp` và kiểm tra/cài `FFmpeg` qua `winget` (yêu cầu máy đã có Python 3.10+).
 3. Nhấp đúp `upsample.bat` để mở giao diện (hoặc chạy bằng dòng lệnh bên dưới).
 
 ## Ví dụ dòng lệnh (CLI)
 
 ```bat
 upsample.bat "C:\Music\song.mp3" --clean auto
+upsample.bat --youtube "https://www.youtube.com/watch?v=..." --clean auto --rar
 upsample.bat "C:\Music\song.mp3" --clean musical_4stem --format flac24
-upsample.bat "C:\Music\song.mp3" --clean auto --reference "C:\Music\ref_master.flac" --format flac24
+upsample.bat "C:\Music\song.mp3" --clean auto
+upsample.bat --youtube "https://www.youtube.com/watch?v=..." --clean auto --rar --reference "C:\Music\ref_master.flac" --format flac24
 upsample.bat "C:\Music\song.mp3" --clean ai_apbwe --format flac24
 upsample.bat "C:\Music\song.mp3" --clean master_ai --export-stems --format flac24
 upsample.bat "C:\Music\vocal_song.mp3" --clean stem_hq --ai-shifts 2 --export-stems --format flac24

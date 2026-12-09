@@ -3,8 +3,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 import gc
+import math
 import os
 from pathlib import Path
+import queue
 import shutil
 import struct
 import subprocess
@@ -25,8 +27,8 @@ APBWE_MODEL_PATH = Path(__file__).with_name("models") / "apbwe.onnx"
 GTCRN_MODEL_PATH = Path(__file__).with_name("models") / "gtcrn.onnx"
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
-_CHUNK_IN = 64000     # 4.0s at 16 kHz
-_OVERLAP_IN = 4000    # 0.25s overlap at 16 kHz
+_CHUNK_IN = 128000    # 8.0s at 16 kHz
+_OVERLAP_IN = 2400    # 0.15s overlap at 16 kHz
 _STEP_IN = _CHUNK_IN - _OVERLAP_IN
 _RATIO = 3            # 16 kHz -> 48 kHz
 _MIN_PAD_IN = 1600    # minimum safe chunk length for FlashSR STFT
@@ -653,8 +655,8 @@ def run_flashsr(
 _APBWE_NFFT = 1024
 _APBWE_HOP = 80
 _APBWE_WIN = 320
-_APBWE_CHUNK = 192000    # 4.0s at 48 kHz
-_APBWE_OVERLAP = 12000   # 0.25s overlap at 48 kHz
+_APBWE_CHUNK = 384000    # 8.0s at 48 kHz (optimal for stereo batch=2 GPU throughput)
+_APBWE_OVERLAP = 8000    # 0.167s overlap at 48 kHz
 _APBWE_STEP = _APBWE_CHUNK - _APBWE_OVERLAP
 
 
@@ -692,9 +694,12 @@ def _apbwe_ola_norm(n_frames: int) -> Any:
     w2 = win * win
     out_len = _APBWE_NFFT + _APBWE_HOP * (n_frames - 1)
     win_sq = np.zeros(out_len, dtype=np.float32)
-    for i in range(n_frames):
-        s = i * _APBWE_HOP
-        win_sq[s : s + _APBWE_NFFT] += w2
+    step_f = math.lcm(_APBWE_NFFT, _APBWE_HOP) // _APBWE_HOP
+    for p in range(step_f):
+        cnt = (n_frames - 1 - p) // step_f + 1 if p < n_frames else 0
+        if cnt > 0:
+            st = p * _APBWE_HOP
+            win_sq[st : st + cnt * _APBWE_NFFT] += np.tile(w2, cnt)
     return np.where(win_sq > 1e-11, win_sq, 1.0).astype(np.float32)
 
 
@@ -705,9 +710,12 @@ def _apbwe_istft(spec: Any, length: int) -> Any:
     frames = np.fft.irfft(spec.T, n=_APBWE_NFFT, axis=1).astype(np.float32) * win
     out_len = _APBWE_NFFT + _APBWE_HOP * (n_frames - 1)
     ola = np.zeros(out_len, dtype=np.float32)
-    for i in range(n_frames):
-        s = i * _APBWE_HOP
-        ola[s : s + _APBWE_NFFT] += frames[i]
+    step_f = math.lcm(_APBWE_NFFT, _APBWE_HOP) // _APBWE_HOP
+    for p in range(step_f):
+        grp = frames[p::step_f]
+        if len(grp):
+            st = p * _APBWE_HOP
+            ola[st : st + len(grp) * _APBWE_NFFT] += grp.ravel()
     ola /= _apbwe_ola_norm(n_frames)
     ola = ola[_APBWE_NFFT // 2 : len(ola) - _APBWE_NFFT // 2]
     if len(ola) > length:
@@ -747,6 +755,7 @@ def run_apbwe(
     cancel_event: threading.Event | None = None,
     progress_cb: Callable[[float, str], None] | None = None,
     pcm_override: Any = None,
+    gpu_ready_event: threading.Event | None = None,
 ) -> Path:
     """Stream AP-BWE ONNX amplitude-phase bandwidth extension -> 48 kHz WAV."""
     if not is_apbwe_available():
@@ -787,16 +796,34 @@ def run_apbwe(
         return c_end, seg, seg_len, feats
 
     def _infer_raw(active_sess: Any, feats: list[tuple[Any, Any, int]]) -> list[tuple[Any, Any, int]]:
+        if len(feats) > 1 and all(f[0].shape == feats[0][0].shape for f in feats):
+            batch_la = np.concatenate([f[0] for f in feats], axis=0)
+            batch_pha = np.concatenate([f[1] for f in feats], axis=0)
+            outs = active_sess.run(out_names, {in_names[0]: batch_la, in_names[1]: batch_pha})
+            return [(outs[0][c], outs[1][c], feats[c][2]) for c in range(len(feats))]
         raw_outs: list[tuple[Any, Any, int]] = []
         for log_amp, pha, pad_len in feats:
             outs = active_sess.run(out_names, {in_names[0]: log_amp, in_names[1]: pha})
             raw_outs.append((outs[0][0], outs[1][0], pad_len))
         return raw_outs
 
+    def _make_cpu_session() -> Any:
+        opts = ort.SessionOptions()
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.intra_op_num_threads = min(4, _CPU_THREADS)
+        opts.inter_op_num_threads = 1
+        return ort.InferenceSession(
+            str(APBWE_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
+        )
+
     prev_tail: Any = None
-    with _StreamingWavWriter(dest_wav, 48000, ch, total_in) as writer, ThreadPoolExecutor(
-        max_workers=1
-    ) as prep_ex, ThreadPoolExecutor(max_workers=1) as post_ex:
+    use_headstart = (
+        gpu_ready_event is not None
+        and not gpu_ready_event.is_set()
+        and ("DmlExecutionProvider" in sess.get_providers())
+        and total_chunks >= 4
+    )
+    with _StreamingWavWriter(dest_wav, 48000, ch, total_in) as writer:
         def _post_and_write(
             raw_outs: list[tuple[Any, Any, int]], seg_len: int, end: int, idx: int
         ) -> None:
@@ -830,54 +857,161 @@ def run_apbwe(
             if progress_cb:
                 progress_cb(min(99.9, ((idx + 1) / total_chunks) * 100.0), "AP-BWE")
 
-        next_fut = prep_ex.submit(_prep_chunk, starts[0])
-        prev_post_fut: Any = None
-        for idx, _ in enumerate(starts):
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("Đã hủy")
-            end, seg, seg_len, feats = next_fut.result()
-            if idx + 1 < total_chunks:
-                next_fut = prep_ex.submit(_prep_chunk, starts[idx + 1])
+        if use_headstart:
+            assert gpu_ready_event is not None
+            cpu_sess = _make_cpu_session()
+            work_q: queue.Queue[tuple[int, int]] = queue.Queue()
+            for idx, c_pos in enumerate(starts):
+                work_q.put((idx, c_pos))
 
-            if cpu_sess is None:
-                try:
-                    with _DML_LOCK:
-                        raw_outs = _infer_raw(sess, feats)
-                except Exception:
-                    stem_mod = sys.modules.get("ai_stem")
-                    rel_fn = getattr(stem_mod, "release_mdx_session", None) if stem_mod else None
-                    if callable(rel_fn):
-                        try:
-                            rel_fn()
-                        except Exception:
-                            pass
+            results_buf: dict[int, tuple[list[tuple[Any, Any, int]], int, int]] = {}
+            worker_err: list[BaseException] = []
+            buf_cond = threading.Condition()
+
+            def _cpu_headstart_worker() -> None:
+                while not gpu_ready_event.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        with buf_cond:
+                            if not worker_err:
+                                worker_err.append(InterruptedError("Đã hủy"))
+                            buf_cond.notify_all()
+                        return
                     try:
-                        with _DML_LOCK:
-                            raw_outs = _infer_raw(sess, feats)
-                    except Exception:
-                        raw_outs = []
+                        idx, c_pos = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        end, _seg, seg_len, feats = _prep_chunk(c_pos)
+                        raw_outs = _infer_raw(cpu_sess, feats)
+                        with buf_cond:
+                            results_buf[idx] = (raw_outs, seg_len, end)
+                            buf_cond.notify_all()
+                    except BaseException as exc:
+                        with buf_cond:
+                            worker_err.append(exc)
+                            buf_cond.notify_all()
+                        return
 
-                ok = bool(raw_outs) and all(
-                    bool(np.all(np.isfinite(la))) and bool(np.all(np.isfinite(ph)))
-                    for la, ph, _ in raw_outs
-                )
-                if not ok:
-                    opts = ort.SessionOptions()
-                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    opts.intra_op_num_threads = _CPU_THREADS
-                    opts.inter_op_num_threads = 1
-                    cpu_sess = ort.InferenceSession(
-                        str(APBWE_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
-                    )
-                    raw_outs = _infer_raw(cpu_sess, feats)
-            else:
-                raw_outs = _infer_raw(cpu_sess, feats)
+            def _gpu_takeover_worker() -> None:
+                while not gpu_ready_event.is_set():
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    if work_q.empty():
+                        return
+                    gpu_ready_event.wait(timeout=0.1)
 
-            if prev_post_fut is not None:
-                prev_post_fut.result()
-            prev_post_fut = post_ex.submit(_post_and_write, raw_outs, seg_len, end, idx)
+                gpu_dead = False
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        with buf_cond:
+                            if not worker_err:
+                                worker_err.append(InterruptedError("Đã hủy"))
+                            buf_cond.notify_all()
+                        return
+                    try:
+                        idx, c_pos = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    try:
+                        end, _seg, seg_len, feats = _prep_chunk(c_pos)
+                        raw_outs: list[tuple[Any, Any, int]] = []
+                        if not gpu_dead:
+                            try:
+                                with _DML_LOCK:
+                                    raw_outs = _infer_raw(sess, feats)
+                            except Exception:
+                                stem_mod = sys.modules.get("ai_stem")
+                                rel_fn = getattr(stem_mod, "release_mdx_session", None) if stem_mod else None
+                                if callable(rel_fn):
+                                    try:
+                                        rel_fn()
+                                    except Exception:
+                                        pass
+                                try:
+                                    with _DML_LOCK:
+                                        raw_outs = _infer_raw(sess, feats)
+                                except Exception:
+                                    raw_outs = []
+                            ok = bool(raw_outs) and all(
+                                bool(np.all(np.isfinite(la))) and bool(np.all(np.isfinite(ph)))
+                                for la, ph, _ in raw_outs
+                            )
+                            if not ok:
+                                gpu_dead = True
+                                raw_outs = _infer_raw(cpu_sess, feats)
+                        else:
+                            raw_outs = _infer_raw(cpu_sess, feats)
 
-        if prev_post_fut is not None:
-            prev_post_fut.result()
+                        with buf_cond:
+                            results_buf[idx] = (raw_outs, seg_len, end)
+                            buf_cond.notify_all()
+                    except BaseException as exc:
+                        with buf_cond:
+                            worker_err.append(exc)
+                            buf_cond.notify_all()
+                        return
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_cpu = pool.submit(_cpu_headstart_worker)
+                f_gpu = pool.submit(_gpu_takeover_worker)
+                for write_idx in range(total_chunks):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("Đã hủy")
+                    with buf_cond:
+                        while write_idx not in results_buf and not worker_err:
+                            buf_cond.wait(timeout=0.2)
+                            if cancel_event and cancel_event.is_set():
+                                raise InterruptedError("Đã hủy")
+                        if worker_err:
+                            raise worker_err[0]
+                        raw_outs, seg_len, end = results_buf.pop(write_idx)
+                    _post_and_write(raw_outs, seg_len, end, write_idx)
+                f_cpu.result()
+                f_gpu.result()
+        else:
+            with ThreadPoolExecutor(max_workers=1) as prep_ex, ThreadPoolExecutor(max_workers=1) as post_ex:
+                next_fut = prep_ex.submit(_prep_chunk, starts[0])
+                prev_post_fut: Any = None
+                for idx, _ in enumerate(starts):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("Đã hủy")
+                    end, seg, seg_len, feats = next_fut.result()
+                    if idx + 1 < total_chunks:
+                        next_fut = prep_ex.submit(_prep_chunk, starts[idx + 1])
+
+                    if cpu_sess is None:
+                        try:
+                            with _DML_LOCK:
+                                raw_outs = _infer_raw(sess, feats)
+                        except Exception:
+                            stem_mod = sys.modules.get("ai_stem")
+                            rel_fn = getattr(stem_mod, "release_mdx_session", None) if stem_mod else None
+                            if callable(rel_fn):
+                                try:
+                                    rel_fn()
+                                except Exception:
+                                    pass
+                            try:
+                                with _DML_LOCK:
+                                    raw_outs = _infer_raw(sess, feats)
+                            except Exception:
+                                raw_outs = []
+
+                        ok = bool(raw_outs) and all(
+                            bool(np.all(np.isfinite(la))) and bool(np.all(np.isfinite(ph)))
+                            for la, ph, _ in raw_outs
+                        )
+                        if not ok:
+                            cpu_sess = _make_cpu_session()
+                            raw_outs = _infer_raw(cpu_sess, feats)
+                    else:
+                        raw_outs = _infer_raw(cpu_sess, feats)
+
+                    if prev_post_fut is not None:
+                        prev_post_fut.result()
+                    prev_post_fut = post_ex.submit(_post_and_write, raw_outs, seg_len, end, idx)
+
+                if prev_post_fut is not None:
+                    prev_post_fut.result()
 
         return writer.finalize(max(1024, total_in * ch * 2), "AP-BWE")

@@ -302,9 +302,17 @@ def _istft_stereo(
         time_frames = np.fft.irfft(full_spec, n=n_fft, axis=1).astype(np.float32) * win
 
         buf = np.zeros(total_padded, dtype=np.float32)
-        for i in range(dim_t):
-            st = i * _HOP
-            buf[st : st + n_fft] += time_frames[i]
+        if n_fft % _HOP == 0:
+            step_f = n_fft // _HOP
+            for p in range(step_f):
+                grp = time_frames[p::step_f]
+                if len(grp):
+                    st = p * _HOP
+                    buf[st : st + len(grp) * n_fft] += grp.ravel()
+        else:
+            for i in range(dim_t):
+                st = i * _HOP
+                buf[st : st + n_fft] += time_frames[i]
         buf /= norm
         out_lr[:, ch] = buf[pad_half : pad_half + out_len]
     return out_lr
@@ -323,7 +331,7 @@ def _run_mdx_chunks(
 ) -> Any:
     total_samples = len(mix)
     chunk_samples = (dim_t - 1) * _HOP
-    step_samples = (chunk_samples * 3) // 4
+    step_samples = (chunk_samples * 7) // 8
     overlap_samples = chunk_samples - step_samples
 
     in_name = sess.get_inputs()[0].name
