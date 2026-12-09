@@ -2,7 +2,11 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.6.0)
+## Tính năng chính (v1.7.0)
+
+- **Phục hồi Nhạc Nén AI `Apollo Universal` (`ai_apollo`, `ai_apollo.py`, `models/apollo.onnx`)**: Mô hình Roformer band-sequence chuyên khôi phục nhạc nén MP3/AAC/Opus toàn dải 44.1 kHz (xuất thuần ONNX FP16-weights ~75 MB, chạy trực tiếp DirectML GPU / CPU không cần PyTorch), đồ thị mượt tự nhiên không cần ghép crossover cứng.
+- **Tối ưu độ mượt phổ & chống kích hoạt nhầm trên nhạc Acoustic/Classical (`v1.7.0`)**: Chống vách cắt 20 kHz YouTube/Opus bằng crossover thích ứng `±1000 Hz`, bổ sung Peak-Hold Cap 95th percentile (`_compute_sr_match_and_slope`) và siết ngưỡng `hf_cutoff` cho nhạc piano/acoustic mộc (`7/7` thể loại đạt *No sharp cutoff* & *Clipping: none found*).
+- **Tải phụ đề YouTube song song (`yt_download.py`)**: Đưa `_try_download_yt_sub` chạy nền song song trong lúc tải MP3, loại bỏ hoàn toàn đoạn dừng 10–25 giây ở mốc 95% (`Đang nhúng ảnh bìa`).
 
 - **Tải & Upsample YouTube hàng loạt + Ảnh bìa 4K (`yt_download.py`, `--youtube`)**: Dán nhiều link YouTube / YouTube Music (hoặc nạp `.txt`), tự tải MP3 + nhúng ảnh bìa sắc nét 4K (`4096x4096`) và upsample tự động qua nút **Bắt đầu** duy nhất (hỗ trợ cả tệp cục bộ lẫn link YouTube trong 1 lần bấm), có prefetch tải trước link tiếp theo khi chạy hàng loạt.
 - **Tự động tải Lyric đồng bộ LRCLIB & Đóng gói `.RAR` (`lrc_packager.py`, `--rar`)**: Tích hợp tìm lời bài hát chuẩn `lrcget` (synced `.lrc` / plain fallback) và đóng gói thành `<Tên bài> - <Ca sĩ chính>.rar` chứa thư mục cùng tên gồm file nhạc + `.lrc` + `cover.jpg` (chỉ giữ mỗi file `.rar` gọn gàng).
@@ -24,7 +28,7 @@ Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Ste
 
 ## Cài đặt (3 bước)
 
-1. Tải bản đóng gói sẵn **`AudioUpsampler_Share.zip`** (gọn nhẹ, kèm `NovaSR` + `FlashSR` + `KimVocal2` + `DFNet3`) hoặc **`AudioUpsampler_Pro_Full.zip`** (đầy đủ 10 mô hình AI, kèm thêm `AP-BWE 48 kHz`, `Mel-Band RoFormer`, `UVR-MDX-NET-Voc_FT`, `Reverb_HQ_By_FoxJoy`, `HTDemucs v4`) tại mục **[Releases](https://github.com/tranbienhao1/AudioUpsampler/releases)** và giải nén vào một thư mục bất kỳ.
+1. Tải bản đóng gói sẵn **`AudioUpsampler_Share.zip`** (gọn nhẹ, kèm `NovaSR` + `FlashSR` + `KimVocal2` + `DFNet3`) hoặc **`AudioUpsampler_Pro_Full.zip`** (đầy đủ 11 mô hình AI, kèm thêm `Apollo Universal`, `AP-BWE 48 kHz`, `Mel-Band RoFormer`, `UVR-MDX-NET-Voc_FT`, `Reverb_HQ_By_FoxJoy`, `HTDemucs v4`) tại mục **[Releases](https://github.com/tranbienhao1/AudioUpsampler/releases)** và giải nén vào một thư mục bất kỳ.
 2. Nhấp đúp `setup.bat` (1 lần duy nhất) để cài `numpy`, `onnxruntime-directml`, `yt-dlp` và kiểm tra/cài `FFmpeg` qua `winget` (yêu cầu máy đã có Python 3.10+).
 3. Nhấp đúp `upsample.bat` để mở giao diện (hoặc chạy bằng dòng lệnh bên dưới).
 
@@ -34,7 +38,7 @@ Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Ste
 upsample.bat "C:\Music\song.mp3" --clean auto
 upsample.bat --youtube "https://www.youtube.com/watch?v=..." --clean auto --rar
 upsample.bat "C:\Music\song.mp3" --clean musical_4stem --format flac24
-upsample.bat "C:\Music\song.mp3" --clean auto
+upsample.bat "C:\Music\song.mp3" --clean ai_apollo --format flac24
 upsample.bat --youtube "https://www.youtube.com/watch?v=..." --clean auto --rar --reference "C:\Music\ref_master.flac" --format flac24
 upsample.bat "C:\Music\song.mp3" --clean ai_apbwe --format flac24
 upsample.bat "C:\Music\song.mp3" --clean master_ai --export-stems --format flac24

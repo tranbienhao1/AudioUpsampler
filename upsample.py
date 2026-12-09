@@ -45,7 +45,7 @@ def _build_true_peak_limiter(final_rate: int, output_format: str, use_soxr: bool
         down += ":osf=s16:dither_method=triangular_hp"
     return (
         f"aresample={os_rate}:{res_opt},"
-        "alimiter=limit=0.861:attack=5:release=50:level=disabled,"
+        "alimiter=limit=0.832:attack=1.5:release=50:level=disabled,"
         f"{down}"
     )
 ENHANCE_POST_FILTER = (
@@ -76,6 +76,7 @@ CLEAN_PRESETS: dict[str, str] = {
     "deep": "",
     "ai_novasr": "",
     "ai_apbwe": "",
+    "ai_apollo": "",
     "ai_sr": "",
     "dj": (
         "highpass=f=28:poles=2,afftdn=nr=14:nf=-30:tn=1,"
@@ -114,6 +115,7 @@ CLEAN_LABEL_TO_KEY: dict[str, str] = {
     "Khử nhiễu cực mạnh (AI + FFT 3 tầng)": "deep",
     "Tái tạo AI Siêu tốc 48k (NovaSR)": "ai_novasr",
     "Tái tạo Chi tiết Pha+Biên độ (AP-BWE 48k)": "ai_apbwe",
+    "Phục hồi Nhạc Nén AI (Apollo Universal 44.1k)": "ai_apollo",
     "Tái tạo AI Super-Res (FlashSR)": "ai_sr",
     "DJ / Live Set (Bass Mono + EQ sạch)": "dj",
     "Studio Multiband 3 dải (Trầm/Trung/Cao)": "master",
@@ -139,6 +141,7 @@ CLEAN_DESCRIPTIONS: dict[str, str] = {
     "deep": "Khử nhiễu 3 tầng cực mạnh (FFT nr=28 + AI RNNoise 1.0 + FFT nr=14) giảm tới ~40 dB nhiễu.",
     "ai_novasr": "Dùng AI NovaSR (ONNX DirectML ~10x realtime) tái tạo dải 15-23 kHz mượt tự nhiên, phù hợp cả bài lẻ lẫn DJ set dài.",
     "ai_apbwe": "Dùng AI AP-BWE (113 MB, dự đoán cả Pha + Biên độ ở 48 kHz) tái tạo vi chi tiết dải cao 15-22 kHz sắc nét, tách bạch.",
+    "ai_apollo": "Dùng AI Apollo Universal (ONNX DirectML, chuyên nhạc nén MP3/AAC/Opus) khử lỗi nén và tái tạo hài âm nhạc cụ & vocal toàn dải mượt tự nhiên.",
     "ai_sr": "Làm sạch nhiễu nền rồi dùng FlashSR (ONNX) tái tạo dải tần cao bị cắt do nén.",
     "dj": "Cắt sub < 28 Hz, gom Bass < 120 Hz về Mono chắc gọn, giảm đục/chói gắt, mở dải sáng.",
     "master": "Nén đa băng tần 3 dải (Trầm/Trung/Cao) độc lập + Bass Mono < 120 Hz & mở rộng stereo.",
@@ -294,15 +297,15 @@ def _extract_lr_rms(main_block: str) -> tuple[float | None, float | None]:
 
 def _estimate_noise_profile(
     source: Path, duration: float = 0.0, channels: int = 2
-) -> tuple[float, float, float, float, float, float, float]:
-    """Estimate high-band noise floor, flatness, stereo side/mid, speech dynamics, and 14k/17.5k/20.5k bands."""
+) -> tuple[float, float, float, float, float, float, float, int]:
+    """Estimate high-band noise floor, flatness, stereo side/mid, speech dynamics, 14k/17.5k/20.5k bands, and exact HF xover."""
     try:
         import numpy as np
     except Exception:
-        return -46.0, 0.3, 0.0, 0.0, -60.0, -65.0, -68.0
+        return -46.0, 0.3, 0.0, 0.0, -60.0, -65.0, -68.0, 0
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return -46.0, 0.3, 0.0, 0.0, -60.0, -65.0, -68.0
+        return -46.0, 0.3, 0.0, 0.0, -60.0, -65.0, -68.0, 0
 
     ch = max(1, min(2, int(channels or 2)))
     sr = 48000
@@ -312,7 +315,7 @@ def _estimate_noise_profile(
     cmd += ["-i", str(source), "-f", "f32le", "-ac", str(ch), "-ar", str(sr), "pipe:1"]
     res = subprocess.run(cmd, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
     if res.returncode or not res.stdout:
-        return -46.0, 0.3, 0.0, 0.0, -60.0, -65.0, -68.0
+        return -46.0, 0.3, 0.0, 0.0, -60.0, -65.0, -68.0, 0
 
     pcm = np.frombuffer(res.stdout, dtype=np.float32).reshape(-1, ch)
     if ch == 2:
@@ -332,7 +335,7 @@ def _estimate_noise_profile(
     hop = 2048
     n = len(x) // hop
     if n < 8:
-        return -80.0, 0.0, side_mid_db, 0.0, -60.0, -65.0, -68.0
+        return -80.0, 0.0, side_mid_db, 0.0, -60.0, -65.0, -68.0, 0
 
     frames = x[: n * hop].reshape(n, hop)
     all_rms_db = 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-12)
@@ -352,16 +355,41 @@ def _estimate_noise_profile(
     b17_frames = 10.0 * np.log10(np.sum(spec[:, m17], axis=1) / scale + 1e-12)
     b14_db = float(np.percentile(b14_frames, 90))
     b17_db = float(np.percentile(b17_frames, 90))
-    m20 = (freqs >= 19500) & (freqs <= 21500)
+    m20 = (freqs >= 20300) & (freqs <= 22000)
     b20_frames = 10.0 * np.log10(np.sum(spec[:, m20], axis=1) / scale + 1e-12)
     b20_db = float(np.percentile(b20_frames, 90))
+
+    bin_freqs = list(range(13000, 22000, 500))
+    bin_dbs: list[float] = []
+    for f0 in bin_freqs:
+        mk = (freqs >= f0) & (freqs < f0 + 500)
+        if np.any(mk):
+            p_mean = float(np.mean(spec[:, mk])) / scale
+            bin_dbs.append(10.0 * math.log10(max(p_mean, 1e-18)))
+        else:
+            bin_dbs.append(-99.0)
+
+    detected_xover = 0
+    for idx in range(2, len(bin_freqs)):
+        f_curr = bin_freqs[idx]
+        if not (14500 <= f_curr <= 21000):
+            continue
+        if bin_dbs[idx - 2] > -85.0 and (
+            (bin_dbs[idx - 2] - bin_dbs[idx] >= 15.0)
+            or (bin_dbs[idx - 1] - bin_dbs[idx] >= 10.0)
+        ):
+            j = idx - 1
+            while j >= 1 and (bin_dbs[j - 1] - bin_dbs[j] >= 2.0):
+                j -= 1
+            detected_xover = max(14200, min(18500, bin_freqs[j] - 500))
+            break
 
     k = max(2, int(n * 0.15))
     q_idx = np.argsort(hi_rms_db)[:k]
     noise_db = float(np.median(hi_rms_db[q_idx]))
     q_pow = hi_pow[q_idx]
     flatness = float(np.median(np.exp(np.mean(np.log(q_pow), axis=1)) / np.mean(q_pow, axis=1)))
-    return round(noise_db, 1), round(flatness, 3), side_mid_db, speech_dyn_db, round(b14_db, 1), round(b17_db, 1), round(b20_db, 1)
+    return round(noise_db, 1), round(flatness, 3), side_mid_db, speech_dyn_db, round(b14_db, 1), round(b17_db, 1), round(b20_db, 1), detected_xover
 
 
 def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> dict[str, Any]:
@@ -421,7 +449,7 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
         )
         if res.returncode:
             raise RuntimeError(res.stderr.strip() or "FFmpeg astats/ebur128 phân tích thất bại")
-        noise_hi_db, noise_flatness, side_mid_db, speech_dyn_db, b14_db, b17_db, b20_db = noise_fut.result()
+        noise_hi_db, noise_flatness, side_mid_db, speech_dyn_db, b14_db, b17_db, b20_db, detected_xover = noise_fut.result()
 
     log = res.stderr or ""
     blocks = _split_astats_blocks(log)
@@ -458,11 +486,18 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
     cliff_16 = b14_db - b17_db
     cliff_19 = b17_db - b20_db
     cliff_db = max(cliff_16, cliff_19)
-    hf_cutoff = (
-        (b14_db > -88.0 and cliff_16 >= 18.0)
-        or (b17_db > -88.0 and cliff_19 >= 18.0)
-        or (rms_high > -65.0 and b14_db < -95.0 and b17_db < -95.0)
-    )
+    has_16k_cut = b14_db > max(-75.0, rms_main - 42.0) and cliff_16 >= 18.0
+    has_19k_cut = b17_db > max(-72.0, rms_main - 44.0) and cliff_19 >= 18.0
+    has_13k_cut = rms_high > max(-42.0, rms_main - 16.0) and b14_db < -95.0 and b17_db < -95.0
+    hf_cutoff = has_16k_cut or has_19k_cut or has_13k_cut
+    if has_16k_cut:
+        hf_cutoff_hz = 16000
+    elif has_19k_cut:
+        hf_cutoff_hz = 19800
+    elif has_13k_cut:
+        hf_cutoff_hz = 13500
+    else:
+        hf_cutoff_hz = 0
     is_noisy_speech = (
         rms_mid > -65.0
         and rms_low < (rms_mid - 6.0)
@@ -496,6 +531,8 @@ def analyze_signal(source: Path, duration: float = 0.0, channels: int = 2) -> di
         "rms_high_db": rms_high,
         "rms_air_db": rms_air,
         "hf_cutoff": hf_cutoff,
+        "hf_cutoff_hz": hf_cutoff_hz,
+        "sr_xover_hz": detected_xover,
         "hf_cliff_db": round(cliff_db, 1),
         "phase_corr": phase_corr,
         "phase_inverted": phase_inverted,
@@ -553,7 +590,7 @@ def build_auto_filters(
 
     if not normalize:
         if tp >= -0.2 or float(stats["peak_db"]) >= -0.3 or float(stats["flat_factor"]) > 0.0:
-            headroom = max(-1.5, min(-0.5, -(tp + 0.5))) if tp > -90.0 else -0.8
+            headroom = max(-6.0, min(-0.5, -(tp + 1.0))) if tp > -90.0 else -0.8
             pre.append(f"volume={headroom:.2f}dB")
             notes.append(f"headroom={headroom:.1f}dB")
 
@@ -684,21 +721,54 @@ def _build_linear_normalize_filter(
     return _loudnorm_fallback()
 
 
-def _compute_novasr_match_db(
+def _select_sr_xover_hz(
+    stats: dict[str, Any] | None,
+    source: Path | None = None,
+    duration_sec: float = 0.0,
+) -> int:
+    """Select adaptive crossover frequency from exact MP3 rolloff knee (14200..18500 Hz)."""
+    if stats is not None:
+        xo = int(stats.get("sr_xover_hz", 0) or 0)
+        if xo > 0:
+            return xo
+        return 18000 if int(stats.get("hf_cutoff_hz", 0) or 0) >= 19000 else 15000
+    if source is not None:
+        try:
+            _, _, _, _, b14_db, b17_db, b20_db, xo = _estimate_noise_profile(source, duration_sec, 2)
+            if xo > 0:
+                return xo
+            if (b14_db - b17_db) < 18.0 and (b17_db - b20_db) >= 18.0:
+                return 18000
+        except Exception:
+            pass
+    return 15000
+
+
+def _build_sr_lo_chain(xover_hz: int = 15000) -> str:
+    """Wide (±1000 Hz) complementary constant-power linear-phase lowpass time-aligned with SR hi-band."""
+    return (
+        f"firequalizer=gain_entry='entry(0,0);entry({xover_hz - 1000},0);entry({xover_hz - 500},-0.8);"
+        f"entry({xover_hz},-3.0);entry({xover_hz + 500},-10.0);entry({xover_hz + 1000},-90)':delay=0.02"
+    )
+
+
+def _compute_sr_match_and_slope(
     source: Path,
     sr_wav: Path,
     duration_sec: float = 0.0,
-    target_drop_db: float = 3.5,
-) -> float:
-    """Measure 14-15.2 kHz source level vs 16.2-17.6 kHz NovaSR level to level-match smoothly."""
+    target_drop_db: float | None = None,
+    xover_hz: int = 15000,
+    bright_extra_db: float = 0.0,
+) -> tuple[float, float]:
+    """Measure unbiased full-signal Welch PSD crossover match (dB) and natural HF slope (dB/kHz)."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
-        return 0.0
+        return 0.0, 1.8
     try:
         import numpy as np
 
-        ss = max(0.0, (duration_sec * 0.4) if duration_sec > 30.0 else 0.0)
-        dur = min(15.0, duration_sec) if duration_sec > 0.0 else 15.0
+        ss = max(0.0, (duration_sec * 0.35) if duration_sec > 60.0 else 0.0)
+        dur = min(60.0, duration_sec) if duration_sec > 0.0 else 60.0
 
         def _read_48k_mono(path: Path) -> Any:
             cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error"]
@@ -714,44 +784,101 @@ def _compute_novasr_match_db(
             a_src = f_src.result()
             a_nv = f_nv.result()
         n = min(len(a_src), len(a_nv))
-        if n < 4096:
-            return 0.0
+        if n < 8192:
+            return 0.0, 1.8
         a_src = a_src[:n]
         a_nv = a_nv[:n]
-        win = np.hanning(n).astype(np.float32)
-        freqs = np.fft.rfftfreq(n, 1.0 / 48000.0)
-        mag_src = np.abs(np.fft.rfft(a_src * win))
-        mag_nv = np.abs(np.fft.rfft(a_nv * win))
+        hop = 8192
+        n_frames = n // hop
+        if n_frames < 2:
+            return 0.0, 1.8
+        win = np.hanning(hop).astype(np.float32)
+        freqs = np.fft.rfftfreq(hop, 1.0 / 48000.0)
+        spec_src = np.abs(np.fft.rfft(a_src[: n_frames * hop].reshape(n_frames, hop) * win, axis=1)) ** 2
+        spec_nv = np.abs(np.fft.rfft(a_nv[: n_frames * hop].reshape(n_frames, hop) * win, axis=1)) ** 2
+        psd_src = np.mean(spec_src, axis=0)
+        psd_nv = np.mean(spec_nv, axis=0)
+        pk_src = np.percentile(spec_src, 95, axis=0)
+        pk_nv = np.percentile(spec_nv, 95, axis=0)
 
-        m_src = (freqs >= 14000.0) & (freqs <= 15200.0)
-        # Skip 16000 Hz and 16807 Hz carrier bins when measuring NovaSR musical level
-        m_nv = ((freqs >= 16200.0) & (freqs <= 16650.0)) | ((freqs >= 17000.0) & (freqs <= 17600.0))
-        if not np.any(m_src) or not np.any(m_nv):
-            return 0.0
-        src_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(mag_src[m_src] ** 2))), 1e-12))
-        nv_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(mag_nv[m_nv] ** 2))), 1e-12))
+        m_lo = (freqs >= float(xover_hz - 2500)) & (freqs <= float(xover_hz - 1500))
+        m_src = (freqs >= float(xover_hz - 1000)) & (freqs <= float(xover_hz - 100))
+        if xover_hz < 17000:
+            # Skip 16000 Hz and 16807 Hz carrier bins when measuring NovaSR musical level
+            m_nv = (
+                (freqs >= float(xover_hz + 500))
+                & (freqs <= float(xover_hz + 1500))
+                & ~((freqs >= 15900.0) & (freqs <= 16100.0))
+                & ~((freqs >= 16700.0) & (freqs <= 16900.0))
+            )
+        else:
+            m_nv = (freqs >= float(xover_hz + 500)) & (freqs <= float(xover_hz + 1500))
+        if not np.any(m_lo) or not np.any(m_src) or not np.any(m_nv):
+            return 0.0, 1.8
+        lo_db = 10.0 * math.log10(max(float(np.mean(psd_src[m_lo])), 1e-18))
+        src_db = 10.0 * math.log10(max(float(np.mean(psd_src[m_src])), 1e-18))
+        nv_db = 10.0 * math.log10(max(float(np.mean(psd_nv[m_nv])), 1e-18))
+        pk_src_db = 10.0 * math.log10(max(float(np.mean(pk_src[m_src])), 1e-18))
+        pk_nv_db = 10.0 * math.log10(max(float(np.mean(pk_nv[m_nv])), 1e-18))
         if src_db < -95.0 or nv_db < -95.0:
-            return 0.0
-        return max(-6.0, min(14.0, (src_db - target_drop_db) - nv_db))
+            return 0.0, 1.8
+        slope_db_per_khz = max(0.8, min(3.5, (lo_db - src_db) / 1.45))
+        drop_db = (target_drop_db if target_drop_db is not None else slope_db_per_khz * 1.55) + bright_extra_db
+        gain_mean = (src_db - drop_db) - nv_db
+        gain_pk = (pk_src_db - drop_db) - pk_nv_db
+        gain_db = max(-6.0, min(20.0, min(gain_mean, gain_pk)))
+        return gain_db, round(slope_db_per_khz, 2)
     except Exception:
-        return 0.0
+        return 0.0, 1.8
 
 
-def _build_novasr_hi_chain(nv_gain_db: float) -> str:
-    """Exact-depth 16 kHz carrier-trimmed 64-bit EQ + linear-phase FIR chain for NovaSR."""
+def _compute_novasr_match_db(
+    source: Path,
+    sr_wav: Path,
+    duration_sec: float = 0.0,
+    target_drop_db: float = 2.0,
+    xover_hz: int = 15000,
+) -> float:
+    """Return active-frame crossover level match (dB)."""
+    gain_db, _ = _compute_sr_match_and_slope(
+        source, sr_wav, duration_sec=duration_sec, target_drop_db=target_drop_db, xover_hz=xover_hz
+    )
+    return gain_db
+
+
+def _build_novasr_hi_chain(nv_gain_db: float, xover_hz: int = 15000) -> str:
+    """Exact-depth 16 kHz carrier-trimmed 64-bit EQ + wide constant-power FIR chain for NovaSR."""
+    notch = "equalizer=f=16000:t=q:w=800:g=-30:r=f64," if xover_hz < 17000 else ""
+    curve = (
+        f"entry(0,-90);entry({xover_hz - 1000},-90);entry({xover_hz - 500},-10.0);"
+        f"entry({xover_hz},-3.0);entry({xover_hz + 500},-0.8);entry({xover_hz + 1000},0);"
+        "entry(21500,-1.5);entry(23000,-6.0);entry(23900,-12.0)"
+    )
     return (
-        "equalizer=f=16000:t=q:w=800:g=-30:r=f64,"
-        "firequalizer=gain_entry='entry(0,-90);entry(15100,-90);entry(15900,0);entry(22500,-2);entry(23800,-18)':delay=0.02,"
+        f"{notch}"
+        f"firequalizer=gain_entry='{curve}':delay=0.02,"
         f"volume={nv_gain_db:+.2f}dB"
     )
 
 
-def _build_apbwe_hi_chain(gain_db: float) -> str:
-    """Linear-phase FIR crossover chain for AP-BWE 48 kHz amplitude-phase extension."""
-    return (
-        "firequalizer=gain_entry='entry(0,-90);entry(15400,-90);entry(16150,0);entry(21000,-1.5);entry(22800,-6);entry(23800,-18)':delay=0.02,"
-        f"volume={gain_db:+.2f}dB"
-    )
+def _build_apbwe_hi_chain(gain_db: float, xover_hz: int = 15000, slope_db_per_khz: float = 1.8) -> str:
+    """Wide (±1000 Hz) constant-power crossover + gentle natural slope continuation for AP-BWE."""
+    edge_hz = xover_hz + 1000
+    slope = min(float(slope_db_per_khz), 2.8)
+    pts = [
+        "entry(0,-90)",
+        f"entry({xover_hz - 1000},-90)",
+        f"entry({xover_hz - 500},-10.0)",
+        f"entry({xover_hz},-3.0)",
+        f"entry({xover_hz + 500},-0.8)",
+        f"entry({edge_hz},0)",
+    ]
+    g225 = -slope * max(0.0, (22500 - edge_hz) / 1000.0)
+    pts.extend([
+        f"entry(22500,{g225:.1f})",
+        f"entry(23800,{g225 - 4.0:.1f})",
+    ])
+    return f"firequalizer=gain_entry='{';'.join(pts)}':delay=0.02,volume={gain_db:+.2f}dB"
 
 
 def _build_parallel_ir_stage(
@@ -806,6 +933,7 @@ def get_ai_runtime_summary() -> str:
         (models_dir / "df3" / "enc.onnx").is_file(),
         (models_dir / "novasr.onnx").is_file(),
         (models_dir / "apbwe.onnx").is_file(),
+        (models_dir / "apollo.onnx").is_file(),
         (models_dir / "flashsr.onnx").is_file(),
         (models_dir / "gtcrn.onnx").is_file(),
     ])
@@ -817,7 +945,7 @@ def get_ai_runtime_summary() -> str:
         accel = "DirectML GPU + CPU" if "DmlExecutionProvider" in provs else "CPU"
     except Exception:
         accel = "FFmpeg DSP"
-    return f"AI Engine: {accel} ({threads} luồng tối ưu) | {ready_count}/10 mô hình ONNX sẵn sàng"
+    return f"AI Engine: {accel} ({threads} luồng tối ưu) | {ready_count}/11 mô hình ONNX sẵn sàng"
 
 
 def upsample_to_flac(
@@ -1425,6 +1553,31 @@ def upsample_to_flac(
             auto_neural_full = source_rate <= 24000
             sr_use_fir_crossover = source_rate > 24000
             notes_list.append("APBWE(AI 15k+)" if source_rate > 24000 else "APBWE(AI full)")
+        elif clean == "ai_apollo":
+            import ai_apollo
+
+            if not ai_apollo.is_available():
+                raise RuntimeError(
+                    "Thiếu onnxruntime hoặc models/apollo.onnx để chạy Phục hồi Nhạc Nén AI (Apollo)."
+                )
+            temp_ctx = tempfile.TemporaryDirectory(prefix="apollo_")
+            sr_wav_path = Path(temp_ctx.name) / "apollo_44k.wav"
+
+            def _on_ai_prog(pct: float, sp: str) -> None:
+                if progress_cb:
+                    progress_cb(pct * 0.75, sp)
+
+            ai_apollo.run_apollo(
+                source,
+                sr_wav_path,
+                channels=channels,
+                cancel_event=cancel_event,
+                progress_cb=_on_ai_prog,
+            )
+            auto_neural_full = True
+            if normalize:
+                stats = analyze_signal(sr_wav_path)
+            notes_list.append("Apollo(Universal AI)")
         elif clean == "ai_sr":
             import ai_sr
 
@@ -1713,7 +1866,7 @@ def upsample_to_flac(
             filters.append(CLEAN_PRESETS["master"])
             use_mono_bass = channels == 2
             notes_list.append("Studio(3Band+MonoBass)" if use_mono_bass else "Studio(3Band)")
-        elif clean not in {"off", "ai_novasr", "ai_apbwe", "ai_sr", "restore_pro", "master_ai", "stem_hq", "stem_roformer", "stem_pro", "stem_demucs", "musical_4stem", "dereverb"}:
+        elif clean not in {"off", "ai_novasr", "ai_apbwe", "ai_apollo", "ai_sr", "restore_pro", "master_ai", "stem_hq", "stem_roformer", "stem_pro", "stem_demucs", "musical_4stem", "dereverb"}:
             filters.append(CLEAN_PRESETS[clean])
 
         if cancel_event and cancel_event.is_set():
@@ -1834,7 +1987,7 @@ def upsample_to_flac(
             else:
                 inst_tail_graph = "[inst_sp]anull[inst_p]"
 
-            makeup_db = 1.1 if (not normalize and stats is not None and float(stats.get("true_peak_db", -99.0)) >= -0.5) else 0.0
+            makeup_db = 0.6 if (not normalize and stats is not None and -1.0 <= float(stats.get("true_peak_db", -99.0)) <= 0.0) else 0.0
             bus_filters = _build_musical_bus_filters(musical_cfg, makeup_db=makeup_db)
             stem_filters = [*filters[:pre_count], *bus_filters, *filters[pre_count:]]
             post_chain = ",".join(stem_filters) if stem_filters else "anull"
@@ -1842,20 +1995,24 @@ def upsample_to_flac(
             if stem_air_wav is not None:
                 cmd += ["-i", str(stem_air_wav)]
                 air_idx = next_in
-                nv_gain_db = _compute_novasr_match_db(
+                xover_hz = _select_sr_xover_hz(stats, source, duration_sec)
+                lo_chain = _build_sr_lo_chain(xover_hz)
+                nv_gain_db, sr_slope = _compute_sr_match_and_slope(
                     source,
                     stem_air_wav,
                     duration_sec=duration_sec,
-                    target_drop_db=(-0.5 if sr_is_apbwe else 3.5) + (2.0 if musical_cfg.get("is_bright_mix") else 0.0),
+                    target_drop_db=None if sr_is_apbwe else 2.5,
+                    xover_hz=xover_hz,
+                    bright_extra_db=0.5 if musical_cfg.get("is_bright_mix") else 0.0,
                 )
-                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db, xover_hz=xover_hz, slope_db_per_khz=sr_slope) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db, xover_hz=xover_hz)
                 fc_stem = (
                     f"[1:a:0]{voc_pre_chain}[voc_pre];"
                     f"{voc_ir_graph};"
                     "[2:a:0]aresample=48000,highpass=f=28:poles=2[inst_pre];"
                     f"{inst_ir_graph};"
                     f"{inst_tail_graph};"
-                    "[voc_p][inst_p]amix=inputs=2:normalize=0:duration=first[stem_base];"
+                    f"[voc_p][inst_p]amix=inputs=2:normalize=0:duration=first,{lo_chain}[stem_base];"
                     f"[{air_idx}:a:0]{hi_chain}[air_hi];"
                     "[stem_base][air_hi]amix=inputs=2:normalize=0:duration=first[stem_mix];"
                     f"[stem_mix]{post_chain}[outa]"
@@ -1914,12 +2071,14 @@ def upsample_to_flac(
             post_chain = ",".join(filters) if filters else "anull"
             if stem_air_wav is not None:
                 cmd += ["-i", str(stem_air_wav)]
-                nv_gain_db = _compute_novasr_match_db(source, stem_air_wav, duration_sec=duration_sec)
-                hi_chain = _build_novasr_hi_chain(nv_gain_db)
+                xover_hz = _select_sr_xover_hz(stats, source, duration_sec)
+                lo_chain = _build_sr_lo_chain(xover_hz)
+                nv_gain_db = _compute_novasr_match_db(source, stem_air_wav, duration_sec=duration_sec, target_drop_db=2.5, xover_hz=xover_hz)
+                hi_chain = _build_novasr_hi_chain(nv_gain_db, xover_hz=xover_hz)
                 fc_stem = (
                     f"[1:a:0]{voc_chain}[voc_p];"
                     f"{inst_graph};"
-                    "[voc_p][inst_p]amix=inputs=2:normalize=0:duration=first[stem_base];"
+                    f"[voc_p][inst_p]amix=inputs=2:normalize=0:duration=first,{lo_chain}[stem_base];"
                     f"[3:a:0]{hi_chain}[air_hi];"
                     "[stem_base][air_hi]amix=inputs=2:normalize=0:duration=first[stem_mix];"
                     f"[stem_mix]{post_chain}[outa]"
@@ -1970,19 +2129,23 @@ def upsample_to_flac(
                 "equalizer=f=220:t=q:w=1.2:g=-1.2"
             )
             oth_slev = max(1.10, float(musical_cfg.get("stereo_slev", 1.14)))
-            makeup_db = 1.1 if (not normalize and stats is not None and float(stats.get("true_peak_db", -99.0)) >= -0.5) else 0.0
+            makeup_db = 0.6 if (not normalize and stats is not None and -1.0 <= float(stats.get("true_peak_db", -99.0)) <= 0.0) else 0.0
             bus_filters = _build_musical_bus_filters(musical_cfg, makeup_db=makeup_db)
             dem_filters = [*filters[:pre_count], *bus_filters, *filters[pre_count:]]
             post_chain = ",".join(dem_filters) if dem_filters else "anull"
             if stem_air_wav is not None:
                 cmd += ["-i", str(stem_air_wav)]
-                nv_gain_db = _compute_novasr_match_db(
+                xover_hz = _select_sr_xover_hz(stats, source, duration_sec)
+                lo_chain = _build_sr_lo_chain(xover_hz)
+                nv_gain_db, sr_slope = _compute_sr_match_and_slope(
                     source,
                     stem_air_wav,
                     duration_sec=duration_sec,
-                    target_drop_db=(-0.5 if sr_is_apbwe else 3.5) + (2.0 if musical_cfg.get("is_bright_mix") else 0.0),
+                    target_drop_db=None if sr_is_apbwe else 2.5,
+                    xover_hz=xover_hz,
+                    bright_extra_db=0.5 if musical_cfg.get("is_bright_mix") else 0.0,
                 )
-                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db, xover_hz=xover_hz, slope_db_per_khz=sr_slope) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db, xover_hz=xover_hz)
                 fc_dem = (
                     f"[1:a:0]{','.join(voc_parts)}[voc_pre];"
                     f"{voc_ir_graph};"
@@ -1991,7 +2154,7 @@ def upsample_to_flac(
                     "[4:a:0]aresample=48000,highpass=f=80:poles=2[oth_pre];"
                     f"{oth_ir_graph};"
                     f"[oth_sp]stereotools=mlev=1:slev={oth_slev:.2f}[oth_p];"
-                    "[voc_p][drm_p][bas_p][oth_p]amix=inputs=4:normalize=0:duration=first[stem_base];"
+                    f"[voc_p][drm_p][bas_p][oth_p]amix=inputs=4:normalize=0:duration=first,{lo_chain}[stem_base];"
                     f"[7:a:0]{hi_chain}[air_hi];"
                     "[stem_base][air_hi]amix=inputs=2:normalize=0:duration=first[stem_mix];"
                     f"[stem_mix]{post_chain}[outa]"
@@ -2061,28 +2224,36 @@ def upsample_to_flac(
                 fc_base = "[1:a:0]highpass=f=20:poles=2[sr_out]"
             elif sr_use_fir_crossover and stem_air_wav is not None:
                 cmd += ["-i", str(stem_air_wav)]
-                nv_gain_db = _compute_novasr_match_db(
+                xover_hz = _select_sr_xover_hz(stats, source, duration_sec)
+                lo_chain = _build_sr_lo_chain(xover_hz)
+                nv_gain_db, sr_slope = _compute_sr_match_and_slope(
                     sr_wav_path,
                     stem_air_wav,
                     duration_sec=duration_sec,
-                    target_drop_db=(1.5 if sr_is_apbwe else 3.5) + (2.0 if (musical_cfg and musical_cfg.get("is_bright_mix")) else 0.0),
+                    target_drop_db=None if sr_is_apbwe else 2.5,
+                    xover_hz=xover_hz,
+                    bright_extra_db=0.5 if (musical_cfg and musical_cfg.get("is_bright_mix")) else 0.0,
                 )
-                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db, xover_hz=xover_hz, slope_db_per_khz=sr_slope) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db, xover_hz=xover_hz)
                 fc_base = (
-                    "[1:a:0]highpass=f=20:poles=2[lo];"
+                    f"[1:a:0]highpass=f=20:poles=2,{lo_chain}[lo];"
                     f"[2:a:0]{hi_chain}[hi];"
                     "[lo][hi]amix=inputs=2:normalize=0:duration=first[sr_out]"
                 )
             elif sr_use_fir_crossover:
-                nv_gain_db = _compute_novasr_match_db(
+                xover_hz = _select_sr_xover_hz(stats, source, duration_sec)
+                lo_chain = _build_sr_lo_chain(xover_hz)
+                nv_gain_db, sr_slope = _compute_sr_match_and_slope(
                     source,
                     sr_wav_path,
                     duration_sec=duration_sec,
-                    target_drop_db=(1.5 if sr_is_apbwe else 3.5) + (2.0 if (musical_cfg and musical_cfg.get("is_bright_mix")) else 0.0),
+                    target_drop_db=None if sr_is_apbwe else 2.5,
+                    xover_hz=xover_hz,
+                    bright_extra_db=0.5 if (musical_cfg and musical_cfg.get("is_bright_mix")) else 0.0,
                 )
-                hi_chain = _build_apbwe_hi_chain(nv_gain_db) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db)
+                hi_chain = _build_apbwe_hi_chain(nv_gain_db, xover_hz=xover_hz, slope_db_per_khz=sr_slope) if sr_is_apbwe else _build_novasr_hi_chain(nv_gain_db, xover_hz=xover_hz)
                 fc_base = (
-                    "[0:a:0]aresample=48000,highpass=f=20:poles=2[lo];"
+                    f"[0:a:0]aresample=48000,highpass=f=20:poles=2,{lo_chain}[lo];"
                     f"[1:a:0]{hi_chain}[hi];"
                     "[lo][hi]amix=inputs=2:normalize=0:duration=first[sr_out]"
                 )
@@ -2097,7 +2268,7 @@ def upsample_to_flac(
                 ir_r_idx = 3 if (sr_use_fir_crossover and stem_air_wav is not None) else 2
                 cmd += ["-i", str(room_ir_path)]
                 pre_chain = ",".join(filters[:pre_count]) if pre_count else "anull"
-                makeup_db = 1.1 if (not normalize and stats is not None and float(stats.get("true_peak_db", -99.0)) >= -0.5) else 0.0
+                makeup_db = 0.6 if (not normalize and stats is not None and -1.0 <= float(stats.get("true_peak_db", -99.0)) <= 0.0) else 0.0
                 bus_chain = ",".join(_build_musical_bus_filters(musical_cfg, makeup_db=makeup_db)) or "anull"
                 post_chain = ",".join(filters[pre_count:]) if len(filters) > pre_count else "anull"
                 ir_graph = _build_parallel_ir_stage(
@@ -2142,7 +2313,7 @@ def upsample_to_flac(
         elif auto_musical_stream and musical_cfg is not None and room_ir_path is not None:
             cmd += ["-i", str(room_ir_path)]
             pre_chain = ",".join(filters[:pre_count]) if pre_count else "anull"
-            makeup_db = 1.1 if (not normalize and stats is not None and float(stats.get("true_peak_db", -99.0)) >= -0.5) else 0.0
+            makeup_db = 0.6 if (not normalize and stats is not None and -1.0 <= float(stats.get("true_peak_db", -99.0)) <= 0.0) else 0.0
             bus_chain = ",".join(_build_musical_bus_filters(musical_cfg, makeup_db=makeup_db)) or "anull"
             ir_graph = _build_parallel_ir_stage(
                 "m_pre", 1, 320, 6000, float(musical_cfg["full_wet"]), "m_sp"
@@ -2438,7 +2609,7 @@ def _export_stem_files(
 
 def _batch_max_workers(clean: str) -> int:
     """Limit concurrent workers to 1 for heavy AI/GPU modes to avoid contention."""
-    if clean in {"auto", "master_ai", "stem_hq", "stem_roformer", "stem_pro", "stem_demucs", "musical_4stem", "restore_pro", "ai_novasr", "ai_apbwe", "ai_sr", "dereverb"}:
+    if clean in {"auto", "master_ai", "stem_hq", "stem_roformer", "stem_pro", "stem_demucs", "musical_4stem", "restore_pro", "ai_novasr", "ai_apbwe", "ai_apollo", "ai_sr", "dereverb"}:
         return 1
     return min(4, os.cpu_count() or 1)
 
@@ -3221,7 +3392,7 @@ def main() -> int:
         "--clean",
         choices=tuple(CLEAN_PRESETS.keys()),
         default="off",
-        help="Chế độ xử lý (off/auto/master_ai/stem_hq/stem_pro/stem_demucs/restore_pro/dereverb/ai/deep/ai_novasr/ai_sr/dj/master/music/enhance/hiss/voice/vinyl)",
+        help="Chế độ xử lý (off/auto/master_ai/stem_hq/stem_pro/stem_demucs/restore_pro/dereverb/ai/deep/ai_novasr/ai_apbwe/ai_apollo/ai_sr/dj/master/music/enhance/hiss/voice/vinyl)",
     )
     parser.add_argument("--normalize", action="store_true", help="Chuẩn hóa âm lượng tuyến tính (-14 LUFS)")
     parser.add_argument("-o", "--output-dir", type=Path, help="Thư mục xuất (mặc định cạnh tệp nguồn)")

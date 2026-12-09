@@ -125,6 +125,13 @@ def download_youtube_mp3(
         cmd.append(clean_url)
 
         proc_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+        sub_thread = threading.Thread(
+            target=_try_download_yt_sub,
+            args=(base_cmd, clean_url, output_dir, ffmpeg_exe, proc_env, cancel_event),
+            daemon=True,
+        )
+        sub_thread.start()
+
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -198,13 +205,14 @@ def download_youtube_mp3(
         if not downloaded:
             raise RuntimeError("yt-dlp hoàn tất nhưng không tạo được tệp .mp3 nào.")
 
-    _try_download_yt_sub(base_cmd, clean_url, output_dir, ffmpeg_exe, proc_env)
-
     if ffmpeg_exe:
         if progress_cb is not None:
             progress_cb(98.0, "nâng ảnh bìa 4K")
         for mp3_path in downloaded:
             upgrade_mp3_cover_4k(mp3_path, ffmpeg_exe)
+
+    if not (cancel_event is not None and cancel_event.is_set()):
+        sub_thread.join(timeout=2.0)
 
     if progress_cb is not None:
         progress_cb(100.0, "xong MP3")
@@ -217,8 +225,11 @@ def _try_download_yt_sub(
     output_dir: Path,
     ffmpeg_exe: str | None,
     proc_env: dict[str, str],
+    cancel_event: threading.Event | None = None,
 ) -> None:
-    """Best-effort download of original YouTube captions (.srt) without failing the main MP3 download."""
+    """Best-effort download of original YouTube captions (.srt/.vtt) without failing the main MP3 download."""
+    if cancel_event is not None and cancel_event.is_set():
+        return
     cmd = [
         *base_cmd,
         "--skip-download",
@@ -226,8 +237,6 @@ def _try_download_yt_sub(
         "--write-auto-subs",
         "--sub-langs",
         "vi-orig,en-orig",
-        "--convert-subs",
-        "srt",
         "--ignore-errors",
         "--windows-filenames",
         "-o",
@@ -241,7 +250,7 @@ def _try_download_yt_sub(
     try:
         subprocess.run(
             cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            env=proc_env, timeout=25, creationflags=_SUBPROCESS_FLAGS,
+            env=proc_env, timeout=15, creationflags=_SUBPROCESS_FLAGS,
         )
     except Exception:
         pass
