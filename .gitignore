@@ -13,6 +13,7 @@ models/*.rnnn
 models/df3/*.onnx
 models/roformer/*.onnx
 models/roformer/*.onnx.data
+models/whisper/*.onnx
 
 # Sample/output audio files
 *.mp3
@@ -20,3 +21,7 @@ models/roformer/*.onnx.data
 *.wav
 *.m4a
 *.opus
+*.rar
+upsample_settings.json
+upsample_history.json
+upsample_session.json

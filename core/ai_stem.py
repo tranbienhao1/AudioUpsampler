@@ -12,6 +12,8 @@ import sys
 import threading
 from typing import Any, Callable
 
+from ai_ort import create_ort_session, get_ort_providers, has_gpu_provider
+
 try:
     import numpy as np
     import onnxruntime as ort
@@ -19,11 +21,11 @@ except ImportError:  # pragma: no cover - optional runtime
     np = None  # type: ignore[assignment]
     ort = None  # type: ignore[assignment]
 
-STEM_MODEL_PATH = Path(__file__).with_name("models") / "Kim_Vocal_2.onnx"
-VOC_FT_MODEL_PATH = Path(__file__).with_name("models") / "UVR-MDX-NET-Voc_FT.onnx"
-DEREVERB_MODEL_PATH = Path(__file__).with_name("models") / "Reverb_HQ_By_FoxJoy.onnx"
-DEMUCS_MODEL_PATH = Path(__file__).with_name("models") / "htdemucs_fp16weights.onnx"
-ROFORMER_MODEL_PATH = Path(__file__).with_name("models") / "roformer" / "duality_student_core_t1100.onnx"
+STEM_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "Kim_Vocal_2.onnx"
+VOC_FT_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "UVR-MDX-NET-Voc_FT.onnx"
+DEREVERB_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "Reverb_HQ_By_FoxJoy.onnx"
+DEMUCS_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "htdemucs_fp16weights.onnx"
+ROFORMER_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "roformer" / "duality_student_core_t1100.onnx"
 ROFORMER_DATA_PATH = ROFORMER_MODEL_PATH.with_name("duality_student_core_t1100.onnx.data")
 _DEMUCS_SOURCES = ("drums", "bass", "other", "vocals")
 _DEMUCS_SAMPLES = int(7.8 * 44100)  # 343,980 samples
@@ -82,38 +84,24 @@ def is_roformer_available() -> bool:
 
 
 def _get_providers() -> list[str]:
-    if ort is not None and "DmlExecutionProvider" in ort.get_available_providers():
-        return ["DmlExecutionProvider", "CPUExecutionProvider"]
-    return ["CPUExecutionProvider"]
+    return get_ort_providers()
 
 
 def _create_session(model_path: Path, opts: Any) -> Any:
-    providers = _get_providers()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    if "DmlExecutionProvider" in providers:
-        opts.enable_mem_pattern = False
-    try:
-        return ort.InferenceSession(
-            str(model_path),
-            sess_options=opts,
-            providers=providers,
-        )
-    except Exception:
-        if providers != ["CPUExecutionProvider"]:
-            opts.enable_mem_pattern = True
-            return ort.InferenceSession(
-                str(model_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-        raise
+    return create_ort_session(model_path, opts)
 
 
 def _release_other_ai_sessions() -> None:
-    """Release cached sessions from ai_df3 / ai_sr to free VRAM when under pressure."""
-    for mod_name in ("ai_df3", "ai_sr"):
+    """Release cached sessions from ai_df3 / ai_sr / ai_apollo / cover_sr / whisper to free VRAM/RAM."""
+    for mod_name, fn_name in (
+        ("ai_df3", "release_sessions"),
+        ("ai_sr", "release_sessions"),
+        ("ai_apollo", "clear_apollo_cache"),
+        ("ai_cover_sr", "clear_cache"),
+        ("ai_whisper", "clear_cache"),
+    ):
         mod = sys.modules.get(mod_name)
-        rel = getattr(mod, "release_sessions", None) if mod is not None else None
+        rel = getattr(mod, fn_name, None) if mod is not None else None
         if callable(rel):
             try:
                 rel()
@@ -339,7 +327,7 @@ def _run_mdx_chunks(
     win = np.hanning(n_fft + 1)[:-1].astype(np.float32)
 
     pred_out = np.zeros((total_samples, 2), dtype=np.float32)
-    fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)[:, np.newaxis]
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32))))[:, np.newaxis]
     fade_out = 1.0 - fade_in
 
     total_chunks = max(1, (max(0, total_samples - chunk_samples) + step_samples - 1) // step_samples + 1)
@@ -363,7 +351,7 @@ def _run_mdx_chunks(
         seg = mix[c_pos:c_end]
         c_len = len(seg)
         if c_len < chunk_samples:
-            seg = np.pad(seg, ((0, chunk_samples - c_len), (0, 0)))
+            seg = np.pad(seg, ((0, chunk_samples - c_len), (0, 0)), mode="reflect" if c_len > 1 else "constant")
         return c_pos, c_end, c_len, _stft_stereo(seg, win, n_fft, dim_f, dim_t)
 
     def _accumulate(c_pos: int, c_end: int, c_len: int, pred: Any) -> None:
@@ -505,6 +493,11 @@ def _run_mdx_with_shifts(
         else:
             shifted_mix = mix
 
+        use_tta = (k % 2 == 1) and shifted_mix.ndim == 2 and shifted_mix.shape[1] == 2
+        if use_tta:
+            # MSST Test-Time Augmentation: stereo L/R flip + polarity inversion
+            shifted_mix = -shifted_mix[:, ::-1]
+
         def _sub_prog(pct: float, sp: str, pass_idx: int = k) -> None:
             if progress_cb:
                 overall = ((pass_idx + pct / 100.0) / n_shifts) * 100.0
@@ -513,7 +506,8 @@ def _run_mdx_with_shifts(
         pred_shifted = _run_mdx_chunks(
             sess, shifted_mix, n_fft, dim_f, dim_t, compensate, label, cancel_event, _sub_prog
         )
-        acc += pred_shifted[shift_amt : shift_amt + total_samples]
+        chunk_crop = pred_shifted[shift_amt : shift_amt + total_samples]
+        acc += (-chunk_crop[:, ::-1]) if use_tta else chunk_crop
 
     return acc / float(n_shifts)
 
@@ -673,7 +667,7 @@ def _get_demucs_session() -> Any:
 
 def _make_demucs_window(n: int, overlap: int) -> Any:
     w = np.ones(n, dtype=np.float32)
-    fade = np.linspace(0.0, 1.0, overlap, dtype=np.float32)
+    fade = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap, dtype=np.float32)))).astype(np.float32)
     w[:overlap] = fade
     w[-overlap:] = fade[::-1]
     return w
@@ -805,6 +799,14 @@ def _roformer_pack_stft(seg: Any, win: Any) -> Any:
     return stft_repr
 
 
+@lru_cache(maxsize=1)
+def _roformer_scatter_idx() -> Any:
+    return (
+        np.arange(_ROFORMER_FRAMES, dtype=np.int32)[:, None] * _ROFORMER_HOP
+        + np.arange(_ROFORMER_N_FFT, dtype=np.int32)[None, :]
+    ).reshape(-1)
+
+
 def _roformer_apply_istft(stft_repr: Any, masks: Any, win: Any, out_len: int) -> Any:
     """Apply complex masks [1, 2050, 1100, 2] to stft_repr and invert to (out_len, 2)."""
     s_c = stft_repr[0, :, :, 0] + 1j * stft_repr[0, :, :, 1]
@@ -812,13 +814,11 @@ def _roformer_apply_istft(stft_repr: Any, masks: Any, win: Any, out_len: int) ->
     masked = (s_c * m_c).astype(np.complex64)
     total_padded = (_ROFORMER_FRAMES - 1) * _ROFORMER_HOP + _ROFORMER_N_FFT
     norm = _roformer_ola_norm()
+    idx = _roformer_scatter_idx()
     out_lr = np.zeros((out_len, 2), dtype=np.float32)
     for ch in range(2):
         frames = np.fft.irfft(masked[ch::2, :].T, n=_ROFORMER_N_FFT, axis=1).astype(np.float32) * win
-        buf = np.zeros(total_padded, dtype=np.float32)
-        for i in range(_ROFORMER_FRAMES):
-            st = i * _ROFORMER_HOP
-            buf[st : st + _ROFORMER_N_FFT] += frames[i]
+        buf = np.bincount(idx, weights=frames.reshape(-1), minlength=total_padded).astype(np.float32)
         buf /= norm
         out_lr[:, ch] = buf[_ROFORMER_PAD : _ROFORMER_PAD + out_len]
     return out_lr
@@ -845,7 +845,7 @@ def separate_stems_roformer(
     n_shifts = max(1, int(shifts))
     acc_out = np.zeros_like(mix, dtype=np.float32)
     overlap_samples = _ROFORMER_CHUNK - _ROFORMER_STEP
-    fade_in = np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32)[:, np.newaxis]
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap_samples, dtype=np.float32))))[:, np.newaxis]
     fade_out = 1.0 - fade_in
 
     for k in range(n_shifts):

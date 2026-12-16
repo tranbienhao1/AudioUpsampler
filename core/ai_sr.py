@@ -14,6 +14,9 @@ import sys
 import threading
 from typing import Any, Callable
 
+from ai_ort import create_ort_session, get_ort_providers, has_gpu_provider, run_with_iobinding_safe
+from pcm_stream import StreamingPcmReader, probe_duration_sec
+
 try:
     import numpy as np
     import onnxruntime as ort
@@ -21,14 +24,14 @@ except ImportError:  # pragma: no cover - optional runtime
     np = None  # type: ignore[assignment]
     ort = None  # type: ignore[assignment]
 
-FLASHSR_MODEL_PATH = Path(__file__).with_name("models") / "flashsr.onnx"
-NOVASR_MODEL_PATH = Path(__file__).with_name("models") / "novasr.onnx"
-APBWE_MODEL_PATH = Path(__file__).with_name("models") / "apbwe.onnx"
-GTCRN_MODEL_PATH = Path(__file__).with_name("models") / "gtcrn.onnx"
+FLASHSR_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "flashsr.onnx"
+NOVASR_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "novasr.onnx"
+APBWE_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "apbwe.onnx"
+GTCRN_MODEL_PATH = Path(__file__).resolve().parent.parent / "models" / "gtcrn.onnx"
 _SUBPROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 _CHUNK_IN = 128000    # 8.0s at 16 kHz
-_OVERLAP_IN = 2400    # 0.15s overlap at 16 kHz
+_OVERLAP_IN = 4000    # 0.25s overlap at 16 kHz (12000 samples at 48 kHz)
 _STEP_IN = _CHUNK_IN - _OVERLAP_IN
 _RATIO = 3            # 16 kHz -> 48 kHz
 _MIN_PAD_IN = 1600    # minimum safe chunk length for FlashSR STFT
@@ -60,28 +63,11 @@ def is_gtcrn_available() -> bool:
 
 
 def _get_providers() -> list[str]:
-    if ort is not None and "DmlExecutionProvider" in ort.get_available_providers():
-        return ["DmlExecutionProvider", "CPUExecutionProvider"]
-    return ["CPUExecutionProvider"]
+    return get_ort_providers()
 
 
 def _create_session(model_path: Path, opts: Any) -> Any:
-    providers = _get_providers()
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    try:
-        return ort.InferenceSession(
-            str(model_path),
-            sess_options=opts,
-            providers=providers,
-        )
-    except Exception:
-        if providers != ["CPUExecutionProvider"]:
-            return ort.InferenceSession(
-                str(model_path),
-                sess_options=opts,
-                providers=["CPUExecutionProvider"],
-            )
-        raise
+    return create_ort_session(model_path, opts)
 
 
 @lru_cache(maxsize=1)
@@ -279,7 +265,7 @@ def _infer_channel_chunked(
 
     out = np.zeros(target_out, dtype=np.float32)
     overlap_out = _OVERLAP_IN * _RATIO
-    fade_in = np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)))).astype(np.float32)
     fade_out = 1.0 - fade_in
 
     pos = 0
@@ -373,11 +359,62 @@ def run_neural_restore(
                 progress_cb(min(99.9, pct), "FlashSR")
 
         with _DML_LOCK:
-            sr_channels = [
-                _infer_channel_chunked(sess, in_name, out_name, ch_data, cancel_event, _tick)
-                for ch_data in work_channels
-            ]
-        stacked = np.stack(sr_channels, axis=1)
+            if ch == 2:
+                try:
+                    total_in = len(work_channels[0])
+                    target_out = total_in * _RATIO
+                    out_lr = np.zeros((target_out, 2), dtype=np.float32)
+                    ov_out = _OVERLAP_IN * _RATIO
+                    f_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, ov_out, dtype=np.float32))))[:, np.newaxis]
+                    f_out = 1.0 - f_in
+                    pos = 0
+                    while pos < total_in:
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("Đã hủy")
+                        end = min(total_in, pos + _CHUNK_IN)
+                        orig_len = end - pos
+                        pad = max(0, _MIN_PAD_IN - orig_len)
+                        seg_l = work_channels[0][pos:end]
+                        seg_r = work_channels[1][pos:end]
+                        if pad:
+                            seg_l = np.pad(seg_l, (0, pad))
+                            seg_r = np.pad(seg_r, (0, pad))
+                        batch_in = np.stack([seg_l, seg_r], axis=0).astype(np.float32, copy=False)
+                        preds = sess.run([out_name], {in_name: batch_in})[0][:, : orig_len * _RATIO]
+                        pred_lr = preds.T
+                        out_start = pos * _RATIO
+                        out_end = min(target_out, out_start + len(pred_lr))
+                        seg_len = out_end - out_start
+                        if pos == 0:
+                            out_lr[out_start:out_end] = pred_lr[:seg_len]
+                        else:
+                            ov = min(ov_out, seg_len)
+                            out_lr[out_start : out_start + ov] = (
+                                out_lr[out_start : out_start + ov] * f_out[:ov] + pred_lr[:ov] * f_in[:ov]
+                            )
+                            if seg_len > ov:
+                                out_lr[out_start + ov : out_end] = pred_lr[ov:seg_len]
+                        _tick()
+                        _tick()
+                        if end >= total_in:
+                            break
+                        pos += _STEP_IN
+                    stacked = np.clip(out_lr, -1.0, 1.0)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    done_chunks = 0
+                    sr_channels = [
+                        _infer_channel_chunked(sess, in_name, out_name, ch_data, cancel_event, _tick)
+                        for ch_data in work_channels
+                    ]
+                    stacked = np.stack(sr_channels, axis=1)
+            else:
+                sr_channels = [
+                    _infer_channel_chunked(sess, in_name, out_name, ch_data, cancel_event, _tick)
+                    for ch_data in work_channels
+                ]
+                stacked = np.stack(sr_channels, axis=1)
         return _encode_wav(stacked, dest_wav, ch, sample_rate=48000), 48000
 
     stacked = np.stack(work_channels, axis=1)
@@ -397,7 +434,7 @@ def _infer_novasr_channel(
     target_out = total_in * _RATIO
     out = np.zeros(target_out, dtype=np.float32)
     overlap_out = _OVERLAP_IN * _RATIO
-    fade_in = np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)))).astype(np.float32)
     fade_out = 1.0 - fade_in
 
     pos = 0
@@ -533,6 +570,16 @@ class _StreamingWavWriter:
             self.dest_wav.unlink(missing_ok=True)
 
 
+def _apply_neural_headroom(pcm: Any, ceiling: float = 0.8414) -> tuple[Any, float]:
+    """Scale peak down to -1.5 dBFS before neural inference and return inverse restore factor."""
+    if not len(pcm):
+        return pcm, 1.0
+    peak = float(np.max(np.abs(pcm)))
+    if peak > ceiling:
+        return (pcm * np.float32(ceiling / peak)).astype(np.float32, copy=False), peak / ceiling
+    return pcm, 1.0
+
+
 def run_novasr(
     source: Path,
     dest_wav: Path,
@@ -550,8 +597,10 @@ def run_novasr(
         raise RuntimeError("Không tìm thấy FFmpeg trong PATH.")
 
     ch = max(1, min(2, int(channels or 2)))
-    pcm = _decode_16k_f32(source, ch, pre_clean=False)
-    total_in = len(pcm)
+    dur_sec = probe_duration_sec(source)
+    est_total_in = max(_CHUNK_IN, int(round(dur_sec * 16000.0))) if dur_sec > 0 else _CHUNK_IN * 4
+    scale = np.float32(0.8414)
+    inv_scale = np.float32(1.0 / 0.8414)
 
     sess = _get_novasr_session()
     in_name = sess.get_inputs()[0].name
@@ -559,34 +608,44 @@ def run_novasr(
     cpu_sess: Any = None
 
     overlap_out = _OVERLAP_IN * _RATIO
-    fade_in = np.linspace(0.0, 1.0, overlap_out, dtype=np.float32)[:, np.newaxis]
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap_out, dtype=np.float32))))[:, np.newaxis]
     fade_out = 1.0 - fade_in
-    total_chunks = max(1, (max(0, total_in - _CHUNK_IN) + _STEP_IN - 1) // _STEP_IN + 1)
+    total_chunks_est = max(1, (max(0, est_total_in - _CHUNK_IN) + _STEP_IN - 1) // _STEP_IN + 1)
 
     prev_tail: Any = None
     done_chunks = 0
-    pos = 0
-    with _StreamingWavWriter(dest_wav, 48000, ch, total_in * _RATIO) as writer:
-        while pos < total_in:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("Đã hủy")
-            end = min(total_in, pos + _CHUNK_IN)
-            seg = pcm[pos:end]
+    total_in_actual = 0
+    with (
+        StreamingPcmReader(source, sample_rate=16000, channels=ch) as reader,
+        _StreamingWavWriter(dest_wav, 48000, ch, est_total_in * _RATIO) as writer,
+    ):
+        for _start_pos, seg_raw, is_last in reader.iter_chunks(_CHUNK_IN, _OVERLAP_IN, cancel_event=cancel_event):
+            seg = (seg_raw * scale).astype(np.float32, copy=False)
             orig_len = len(seg)
+            total_in_actual = reader.total_frames_read
             pad = max(4, _MIN_PAD_IN - orig_len)
             target_seg_out = orig_len * _RATIO
 
-            def _infer_seg(active_sess: Any) -> Any:
+            def _infer_seg(active_sess: Any, is_gpu: bool) -> Any:
+                if ch == 2:
+                    try:
+                        buf = np.pad(seg, ((0, pad), (0, 0)))
+                        batch_in = np.ascontiguousarray(buf.T[:, np.newaxis, :], dtype=np.float32)
+                        lock = _DML_LOCK if is_gpu else None
+                        pr = run_with_iobinding_safe(active_sess, {in_name: batch_in}, [out_name], lock=lock)[0][:, 0, :target_seg_out]
+                        return np.ascontiguousarray(pr.T, dtype=np.float32)
+                    except Exception:
+                        pass
                 cols = []
+                lock = _DML_LOCK if is_gpu else None
                 for c in range(ch):
                     buf = np.pad(seg[:, c], (0, pad))
-                    pr = active_sess.run([out_name], {in_name: buf.reshape(1, 1, -1)})[0].reshape(-1)
+                    pr = run_with_iobinding_safe(active_sess, {in_name: buf.reshape(1, 1, -1)}, [out_name], lock=lock)[0].reshape(-1)
                     cols.append(pr[:target_seg_out])
                 return np.stack(cols, axis=1).astype(np.float32, copy=False)
 
             if cpu_sess is None:
-                with _DML_LOCK:
-                    pred_lr = _infer_seg(sess)
+                pred_lr = _infer_seg(sess, True)
                 seg_peak = float(np.max(np.abs(seg)))
                 ok = bool(np.all(np.isfinite(pred_lr))) and (
                     float(np.max(np.abs(pred_lr))) >= 1e-6 or seg_peak < 1e-4
@@ -599,11 +658,10 @@ def run_novasr(
                     cpu_sess = ort.InferenceSession(
                         str(NOVASR_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
                     )
-                    pred_lr = _infer_seg(cpu_sess)
+                    pred_lr = _infer_seg(cpu_sess, False)
             else:
-                pred_lr = _infer_seg(cpu_sess)
+                pred_lr = _infer_seg(cpu_sess, False)
 
-            is_last = end >= total_in
             if prev_tail is None:
                 if is_last or len(pred_lr) <= overlap_out:
                     to_write = pred_lr
@@ -621,15 +679,16 @@ def run_novasr(
                     to_write = np.concatenate([blended, rest[:-overlap_out]], axis=0)
                     prev_tail = rest[-overlap_out:].copy()
 
+            to_write = (to_write * inv_scale).astype(np.float32, copy=False)
             writer.write(to_write)
             done_chunks += 1
             if progress_cb:
-                progress_cb(min(99.9, (done_chunks / total_chunks) * 100.0), "NovaSR")
+                pct = min(99.9, (done_chunks / max(done_chunks, total_chunks_est)) * 100.0)
+                progress_cb(pct, "NovaSR")
             if is_last:
                 break
-            pos += _STEP_IN
 
-        return writer.finalize(max(1024, total_in * _RATIO * ch * 2), "NovaSR")
+        return writer.finalize(max(1024, total_in_actual * _RATIO * ch * 2), "NovaSR")
 
 
 def run_flashsr(
@@ -690,32 +749,35 @@ def _apbwe_stft(audio: Any) -> Any:
 @lru_cache(maxsize=8)
 def _apbwe_ola_norm(n_frames: int) -> Any:
     """Precomputed squared-Hann OLA normalization envelope for AP-BWE iSTFT."""
-    win = _apbwe_padded_hann()
-    w2 = win * win
+    pad_left = (_APBWE_NFFT - _APBWE_WIN) // 2
+    w2_mid = (_apbwe_padded_hann() ** 2)[pad_left : pad_left + _APBWE_WIN]
     out_len = _APBWE_NFFT + _APBWE_HOP * (n_frames - 1)
     win_sq = np.zeros(out_len, dtype=np.float32)
-    step_f = math.lcm(_APBWE_NFFT, _APBWE_HOP) // _APBWE_HOP
+    step_f = _APBWE_WIN // _APBWE_HOP  # 320 // 80 == 4 (exact)
     for p in range(step_f):
         cnt = (n_frames - 1 - p) // step_f + 1 if p < n_frames else 0
         if cnt > 0:
-            st = p * _APBWE_HOP
-            win_sq[st : st + cnt * _APBWE_NFFT] += np.tile(w2, cnt)
+            st = pad_left + p * _APBWE_HOP
+            win_sq[st : st + cnt * _APBWE_WIN] += np.tile(w2_mid, cnt)
     return np.where(win_sq > 1e-11, win_sq, 1.0).astype(np.float32)
 
 
 def _apbwe_istft(spec: Any, length: int) -> Any:
-    """Torch-faithful iSTFT with cached squared-window OLA normalization."""
+    """Torch-faithful iSTFT with exact 4-phase squared-window OLA normalization."""
     win = _apbwe_padded_hann()
+    pad_left = (_APBWE_NFFT - _APBWE_WIN) // 2
     n_frames = spec.shape[1]
-    frames = np.fft.irfft(spec.T, n=_APBWE_NFFT, axis=1).astype(np.float32) * win
+    frames_mid = (np.fft.irfft(spec.T, n=_APBWE_NFFT, axis=1).astype(np.float32) * win)[
+        :, pad_left : pad_left + _APBWE_WIN
+    ]
     out_len = _APBWE_NFFT + _APBWE_HOP * (n_frames - 1)
     ola = np.zeros(out_len, dtype=np.float32)
-    step_f = math.lcm(_APBWE_NFFT, _APBWE_HOP) // _APBWE_HOP
+    step_f = _APBWE_WIN // _APBWE_HOP  # 320 // 80 == 4 (exact)
     for p in range(step_f):
-        grp = frames[p::step_f]
+        grp = frames_mid[p::step_f]
         if len(grp):
-            st = p * _APBWE_HOP
-            ola[st : st + len(grp) * _APBWE_NFFT] += grp.ravel()
+            st = pad_left + p * _APBWE_HOP
+            ola[st : st + len(grp) * _APBWE_WIN] += grp.ravel()
     ola /= _apbwe_ola_norm(n_frames)
     ola = ola[_APBWE_NFFT // 2 : len(ola) - _APBWE_NFFT // 2]
     if len(ola) > length:
@@ -723,6 +785,36 @@ def _apbwe_istft(spec: Any, length: int) -> Any:
     elif len(ola) < length:
         ola = np.pad(ola, (0, length - len(ola)))
     return ola
+
+
+def _remove_apbwe_hop_spurs(sig: Any, hop: int = _APBWE_HOP, sr: int = 48000) -> Any:
+    """Clamp narrowband k * 600 Hz AP-BWE hop-rate carrier spurs above 13.2 kHz without notching."""
+    n = len(sig)
+    if n < 4096:
+        return sig
+    X = np.fft.rfft(np.asarray(sig, dtype=np.float32))
+    mag = np.abs(X)
+    df = sr / float(n)
+    f_step = sr / float(hop)
+    max_k = int((sr * 0.5 - 200.0) // f_step)
+    for k in range(22, max_k + 1):
+        f0 = k * f_step
+        c_lo = max(1, int((f0 - 25.0) / df))
+        c_hi = min(len(X) - 1, int((f0 + 25.0) / df) + 1)
+        l_lo = max(1, int((f0 - 80.0) / df))
+        l_hi = max(l_lo + 1, int((f0 - 30.0) / df))
+        r_lo = min(len(X) - 2, int((f0 + 30.0) / df))
+        r_hi = min(len(X) - 1, int((f0 + 80.0) / df))
+        ref_parts = np.concatenate([mag[l_lo:l_hi], mag[r_lo:r_hi]])
+        if not len(ref_parts):
+            continue
+        ref_rms = float(np.sqrt(np.mean(ref_parts * ref_parts))) + 1e-12
+        sub_mag = mag[c_lo:c_hi]
+        hot = sub_mag > (ref_rms * 1.5)
+        if np.any(hot):
+            idx = np.where(hot)[0] + c_lo
+            X[idx] *= (ref_rms * 1.1) / mag[idx]
+    return np.fft.irfft(X, n=n).astype(np.float32)
 
 
 def _decode_apbwe_48k_f32(source: Path, channels: int) -> Any:
@@ -764,26 +856,14 @@ def run_apbwe(
         )
 
     ch = max(1, min(2, int(channels or 2)))
-    pcm = pcm_override if pcm_override is not None else _decode_apbwe_48k_f32(source, ch)
-    total_in = len(pcm)
-
     sess = _get_apbwe_session()
     in_names = [i.name for i in sess.get_inputs()]
     out_names = [o.name for o in sess.get_outputs()]
     cpu_sess: Any = None
-
-    fade_in = np.linspace(0.0, 1.0, _APBWE_OVERLAP, dtype=np.float32)[:, np.newaxis]
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, _APBWE_OVERLAP, dtype=np.float32))))[:, np.newaxis]
     fade_out = 1.0 - fade_in
-    starts = list(range(0, max(1, total_in - _APBWE_CHUNK + 1), _APBWE_STEP))
-    if not starts or (starts[-1] + _APBWE_CHUNK < total_in):
-        last_start = starts[-1] + _APBWE_STEP if starts else 0
-        if last_start < total_in:
-            starts.append(last_start)
-    total_chunks = len(starts)
 
-    def _prep_chunk(c_pos: int) -> tuple[int, Any, int, list[tuple[Any, Any, int]]]:
-        c_end = min(total_in, c_pos + _APBWE_CHUNK)
-        seg = pcm[c_pos:c_end]
+    def _prep_seg_feats(seg: Any) -> tuple[int, list[tuple[Any, Any, int]]]:
         seg_len = len(seg)
         feats: list[tuple[Any, Any, int]] = []
         for c in range(ch):
@@ -793,17 +873,17 @@ def run_apbwe(
             log_amp = np.log(np.abs(spec) + 1e-4).astype(np.float32)[None]
             pha = np.angle(spec).astype(np.float32)[None]
             feats.append((log_amp, pha, len(pad_sig)))
-        return c_end, seg, seg_len, feats
+        return seg_len, feats
 
-    def _infer_raw(active_sess: Any, feats: list[tuple[Any, Any, int]]) -> list[tuple[Any, Any, int]]:
+    def _infer_raw(active_sess: Any, feats: list[tuple[Any, Any, int]], lock: threading.Lock | None = None) -> list[tuple[Any, Any, int]]:
         if len(feats) > 1 and all(f[0].shape == feats[0][0].shape for f in feats):
             batch_la = np.concatenate([f[0] for f in feats], axis=0)
             batch_pha = np.concatenate([f[1] for f in feats], axis=0)
-            outs = active_sess.run(out_names, {in_names[0]: batch_la, in_names[1]: batch_pha})
+            outs = run_with_iobinding_safe(active_sess, {in_names[0]: batch_la, in_names[1]: batch_pha}, out_names, lock=lock)
             return [(outs[0][c], outs[1][c], feats[c][2]) for c in range(len(feats))]
         raw_outs: list[tuple[Any, Any, int]] = []
         for log_amp, pha, pad_len in feats:
-            outs = active_sess.run(out_names, {in_names[0]: log_amp, in_names[1]: pha})
+            outs = run_with_iobinding_safe(active_sess, {in_names[0]: log_amp, in_names[1]: pha}, out_names, lock=lock)
             raw_outs.append((outs[0][0], outs[1][0], pad_len))
         return raw_outs
 
@@ -816,11 +896,120 @@ def run_apbwe(
             str(APBWE_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
         )
 
+    dur_sec = probe_duration_sec(source) if pcm_override is None else 0.0
+    want_headstart_decode = (
+        pcm_override is not None
+        or (
+            gpu_ready_event is not None
+            and not gpu_ready_event.is_set()
+            and has_gpu_provider(sess.get_providers())
+            and (dur_sec <= 0.0 or dur_sec <= 900.0)
+        )
+    )
+
+    if not want_headstart_decode:
+        est_total_in = max(_APBWE_CHUNK, int(round(dur_sec * 48000.0))) if dur_sec > 0 else _APBWE_CHUNK * 4
+        total_chunks_est = max(1, (max(0, est_total_in - _APBWE_CHUNK) + _APBWE_STEP - 1) // _APBWE_STEP + 1)
+        scale = np.float32(0.8414)
+        inv_scale = np.float32(1.0 / 0.8414)
+        prev_tail: Any = None
+        done_chunks = 0
+        total_in_actual = 0
+        with (
+            StreamingPcmReader(source, sample_rate=None, channels=ch, af="aresample=12000,aresample=48000") as reader,
+            _StreamingWavWriter(dest_wav, 48000, ch, est_total_in) as writer,
+        ):
+            def _write_stream_chunk(raw_outs: list[tuple[Any, Any, int]], seg_len: int, is_last: bool, idx: int) -> None:
+                nonlocal prev_tail
+                cols = []
+                for log_amp_wb, pha_wb, pad_len in raw_outs:
+                    amp_wb = np.exp(np.clip(log_amp_wb, -20.0, 10.0))
+                    com = (amp_wb * (np.cos(pha_wb) + 1j * np.sin(pha_wb))).astype(np.complex64)
+                    cols.append(_remove_apbwe_hop_spurs(_apbwe_istft(com, length=pad_len)[:seg_len]))
+                pred_lr = np.stack(cols, axis=1).astype(np.float32, copy=False)
+                if prev_tail is None:
+                    if is_last or len(pred_lr) <= _APBWE_OVERLAP:
+                        to_write = pred_lr
+                    else:
+                        to_write = pred_lr[:-_APBWE_OVERLAP]
+                        prev_tail = pred_lr[-_APBWE_OVERLAP:].copy()
+                else:
+                    ov = min(_APBWE_OVERLAP, len(pred_lr), len(prev_tail))
+                    blended = prev_tail[:ov] * fade_out[:ov] + pred_lr[:ov] * fade_in[:ov]
+                    rest = pred_lr[ov:]
+                    if is_last or len(rest) <= _APBWE_OVERLAP:
+                        to_write = np.concatenate([blended, rest], axis=0) if len(rest) else blended
+                        prev_tail = None
+                    else:
+                        to_write = np.concatenate([blended, rest[:-_APBWE_OVERLAP]], axis=0)
+                        prev_tail = rest[-_APBWE_OVERLAP:].copy()
+                writer.write((to_write * inv_scale).astype(np.float32, copy=False))
+                if progress_cb:
+                    progress_cb(min(99.9, ((idx + 1) / max(idx + 1, total_chunks_est)) * 100.0), "AP-BWE")
+
+            with ThreadPoolExecutor(max_workers=1) as post_ex:
+                prev_post_fut: Any = None
+                for _start_pos, seg_raw, is_last in reader.iter_chunks(_APBWE_CHUNK, _APBWE_OVERLAP, cancel_event=cancel_event):
+                    seg = (seg_raw * scale).astype(np.float32, copy=False)
+                    total_in_actual = reader.total_frames_read
+                    seg_len, feats = _prep_seg_feats(seg)
+                    if cpu_sess is None:
+                        try:
+                            raw_outs = _infer_raw(sess, feats, lock=_DML_LOCK)
+                        except Exception:
+                            stem_mod = sys.modules.get("ai_stem")
+                            rel_fn = getattr(stem_mod, "release_mdx_session", None) if stem_mod else None
+                            if callable(rel_fn):
+                                try:
+                                    rel_fn()
+                                except Exception:
+                                    pass
+                            try:
+                                raw_outs = _infer_raw(sess, feats, lock=_DML_LOCK)
+                            except Exception:
+                                raw_outs = []
+                        ok = bool(raw_outs) and all(
+                            bool(np.all(np.isfinite(la))) and bool(np.all(np.isfinite(ph)))
+                            for la, ph, _ in raw_outs
+                        )
+                        if not ok:
+                            cpu_sess = _make_cpu_session()
+                            raw_outs = _infer_raw(cpu_sess, feats, lock=None)
+                    else:
+                        raw_outs = _infer_raw(cpu_sess, feats, lock=None)
+
+                    if prev_post_fut is not None:
+                        prev_post_fut.result()
+                    prev_post_fut = post_ex.submit(_write_stream_chunk, raw_outs, seg_len, is_last, done_chunks)
+                    done_chunks += 1
+                    if is_last:
+                        break
+                if prev_post_fut is not None:
+                    prev_post_fut.result()
+            return writer.finalize(max(1024, total_in_actual * ch * 2), "AP-BWE")
+
+    pcm = pcm_override if pcm_override is not None else _decode_apbwe_48k_f32(source, ch)
+    pcm, inv_scale = _apply_neural_headroom(pcm)
+    total_in = len(pcm)
+
+    starts = list(range(0, max(1, total_in - _APBWE_CHUNK + 1), _APBWE_STEP))
+    if not starts or (starts[-1] + _APBWE_CHUNK < total_in):
+        last_start = starts[-1] + _APBWE_STEP if starts else 0
+        if last_start < total_in:
+            starts.append(last_start)
+    total_chunks = len(starts)
+
+    def _prep_chunk(c_pos: int) -> tuple[int, Any, int, list[tuple[Any, Any, int]]]:
+        c_end = min(total_in, c_pos + _APBWE_CHUNK)
+        seg = pcm[c_pos:c_end]
+        seg_len, feats = _prep_seg_feats(seg)
+        return c_end, seg, seg_len, feats
+
     prev_tail: Any = None
     use_headstart = (
         gpu_ready_event is not None
         and not gpu_ready_event.is_set()
-        and ("DmlExecutionProvider" in sess.get_providers())
+        and has_gpu_provider(sess.get_providers())
         and total_chunks >= 4
     )
     with _StreamingWavWriter(dest_wav, 48000, ch, total_in) as writer:
@@ -832,7 +1021,7 @@ def run_apbwe(
             for log_amp_wb, pha_wb, pad_len in raw_outs:
                 amp_wb = np.exp(np.clip(log_amp_wb, -20.0, 10.0))
                 com = (amp_wb * (np.cos(pha_wb) + 1j * np.sin(pha_wb))).astype(np.complex64)
-                cols.append(_apbwe_istft(com, length=pad_len)[:seg_len])
+                cols.append(_remove_apbwe_hop_spurs(_apbwe_istft(com, length=pad_len)[:seg_len]))
             pred_lr = np.stack(cols, axis=1).astype(np.float32, copy=False)
 
             is_last = end >= total_in
@@ -853,6 +1042,8 @@ def run_apbwe(
                     to_write = np.concatenate([blended, rest[:-_APBWE_OVERLAP]], axis=0)
                     prev_tail = rest[-_APBWE_OVERLAP:].copy()
 
+            if inv_scale != 1.0:
+                to_write = (to_write * np.float32(inv_scale)).astype(np.float32, copy=False)
             writer.write(to_write)
             if progress_cb:
                 progress_cb(min(99.9, ((idx + 1) / total_chunks) * 100.0), "AP-BWE")

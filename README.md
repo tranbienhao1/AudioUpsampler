@@ -2,7 +2,12 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.7.0)
+## Tính năng chính (v1.8.0)
+
+- **Kiến trúc mô-đun & Giao diện Sáng/Tối + ABX 10 lượt (`v1.8.0`)**: Tách gọn `upsample.py` thành `core/pipeline.py`, `core/audio_metrics.py`, `core/audio_qa.py`, `core/pcm_stream.py`, `ui/app.py`, `ui/theme.py` kèm bộ test tự động `tests/`. Giao diện hỗ trợ đổi nhanh **Light/Dark** (`DwmSetWindowAttribute`), bảng hàng đợi `Treeview` + **Thử lại mục lỗi**, trình nghe **A/B tức thì không khựng** qua WinMM (`core/ab_player.py`) và **ABX 10 lượt** tính `p-value`.
+- **Auto-QA, ReplayGain Album, Chapter Split & MCP QA (`v1.8.0`)**: Thêm kiểm định đầu ra tự động (`--qa`), tính `REPLAYGAIN_ALBUM_GAIN/PEAK` cho batch FLAC (`--album-replaygain`), tách video YouTube theo chapter (`--split-chapters`), nút **Cập nhật yt-dlp** 1-click, và MCP server `mcp_audio_qa.py` (`audio-upsampler-qa`) để audit/benchmark đầu ra trực tiếp.
+- **Tải YouTube không nén lại MP3 + Streaming PCM + Auto-Apollo (`v1.8.0`)**: `core/yt_download.py` tải thẳng stream gốc Opus/M4A (không qua bước nén lại MP3) hỗ trợ `--yt-cookies` (`chrome`/`edge`/`firefox`/`brave`), `StreamingPcmReader` giữ RAM thấp cho mixset nhiều giờ trên `NovaSR`/`AP-BWE`/`Apollo`, tự động kích hoạt `Apollo` cho file nén bitrate thấp trong `auto`/`master_ai`, `run_with_iobinding_safe` trên ONNX Runtime, và thêm định dạng xuất **ALAC** + **WAV 24-bit**.
+- **Train AI Colab bền vững (`train/`, `v1.8.0`)**: Bổ sung AMP (`--amp auto`), Gradient Checkpointing (`--grad-checkpoint`), `MelPerceptualLoss`, GAN Discriminator tùy chọn (`--use-gan`), và tự động hạ micro-batch khi gặp CUDA OOM.
 
 - **Phục hồi Nhạc Nén AI `Apollo Universal` (`ai_apollo`, `ai_apollo.py`, `models/apollo.onnx`)**: Mô hình Roformer band-sequence chuyên khôi phục nhạc nén MP3/AAC/Opus toàn dải 44.1 kHz (xuất thuần ONNX FP16-weights ~75 MB, chạy trực tiếp DirectML GPU / CPU không cần PyTorch), đồ thị mượt tự nhiên không cần ghép crossover cứng.
 - **Tối ưu độ mượt phổ & chống kích hoạt nhầm trên nhạc Acoustic/Classical (`v1.7.0`)**: Chống vách cắt 20 kHz YouTube/Opus bằng crossover thích ứng `±1000 Hz`, bổ sung Peak-Hold Cap 95th percentile (`_compute_sr_match_and_slope`) và siết ngưỡng `hf_cutoff` cho nhạc piano/acoustic mộc (`7/7` thể loại đạt *No sharp cutoff* & *Clipping: none found*).

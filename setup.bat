@@ -24,13 +24,14 @@ if errorlevel 1 (
 ) else (
     echo FFmpeg OK.
 )
-echo [3/3] Kiem tra thu muc models...
+echo [3/3] Kiem tra thu muc models & ONNX Runtime...
 if not exist "%~dp0models\Kim_Vocal_2.onnx" (
     echo [LOI] Thieu thu muc models\.
     pause
     exit /b 1
 ) else (
-    echo Models AI OK.
+    echo Models AI OK. Dang kiem tra chi tiet ONNX...
+    py "%~dp0core\verify_models.py"
 )
 echo === Hoan tat! Nhan dup upsample.bat de chay. ===
 pause

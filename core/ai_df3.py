@@ -11,6 +11,8 @@ import gc
 from pathlib import Path
 from typing import Any, Callable
 
+from ai_ort import create_ort_session
+
 try:
     import numpy as np
 except ImportError:
@@ -21,7 +23,7 @@ try:
 except ImportError:
     ort = None  # type: ignore[assignment]
 
-DF3_DIR = Path(__file__).with_name("models") / "df3"
+DF3_DIR = Path(__file__).resolve().parent.parent / "models" / "df3"
 ENC_PATH = DF3_DIR / "enc.onnx"
 ERB_DEC_PATH = DF3_DIR / "erb_dec.onnx"
 DF_DEC_PATH = DF3_DIR / "df_dec.onnx"
@@ -55,23 +57,7 @@ def is_available() -> bool:
 
 
 def _create_session(model_path: Path, opts: Any) -> Any:
-    provs = (
-        ["DmlExecutionProvider", "CPUExecutionProvider"]
-        if ort is not None and "DmlExecutionProvider" in ort.get_available_providers()
-        else ["CPUExecutionProvider"]
-    )
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    if "DmlExecutionProvider" in provs:
-        opts.enable_mem_pattern = False
-    try:
-        return ort.InferenceSession(str(model_path), sess_options=opts, providers=provs)
-    except Exception:
-        if provs != ["CPUExecutionProvider"]:
-            opts.enable_mem_pattern = True
-            return ort.InferenceSession(
-                str(model_path), sess_options=opts, providers=["CPUExecutionProvider"]
-            )
-        raise
+    return create_ort_session(model_path, opts)
 
 
 @lru_cache(maxsize=1)
@@ -167,7 +153,7 @@ def _stft(mono_48k: Any) -> tuple[Any, int]:
 
 
 def _istft(spec: Any, orig_len: int) -> Any:
-    """Inverse Vorbis-windowed STFT reconstructing 48 kHz mono float32."""
+    """Vectorized 2-phase inverse Vorbis-windowed STFT reconstructing 48 kHz mono float32."""
     win = _vorbis_window()
     pad_left = FFT_SIZE - HOP_SIZE
     n_frames = spec.shape[0]
@@ -176,9 +162,12 @@ def _istft(spec: Any, orig_len: int) -> Any:
     time_frames *= win
 
     out = np.zeros(total_len, dtype=np.float32)
-    for i in range(n_frames):
-        st = i * HOP_SIZE
-        out[st : st + FFT_SIZE] += time_frames[i]
+    even = time_frames[0::2]
+    odd = time_frames[1::2]
+    if len(even):
+        out[: len(even) * FFT_SIZE] += np.ascontiguousarray(even).reshape(-1)
+    if len(odd):
+        out[HOP_SIZE : HOP_SIZE + len(odd) * FFT_SIZE] += np.ascontiguousarray(odd).reshape(-1)
     trimmed = out[pad_left : pad_left + orig_len]
     return np.clip(trimmed, -1.0, 1.0)
 
@@ -224,6 +213,36 @@ def _denoise_channel_df3(
     progress_cb: Callable[[float], None] | None = None,
     atten_lim_db: float | None = None,
 ) -> Any:
+    total_samples = int(len(mono_48k))
+    seg_max = 90 * SR
+    if total_samples > seg_max:
+        seg_n = 60 * SR
+        ov_n = SR
+        step_n = seg_n - ov_n
+        out = np.zeros(total_samples, dtype=np.float32)
+        fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, ov_n, dtype=np.float32)))).astype(np.float32)
+        fade_out = 1.0 - fade_in
+        pos = 0
+        while pos < total_samples:
+            end = min(total_samples, pos + seg_n)
+            seg_out = _denoise_channel_df3(
+                mono_48k[pos:end],
+                cancel_event,
+                (lambda f, p=pos, e=end: progress_cb((p + f * (e - p)) / total_samples)) if progress_cb else None,
+                atten_lim_db=atten_lim_db,
+            )
+            if pos == 0:
+                out[:end] = seg_out
+            else:
+                ov = min(ov_n, len(seg_out))
+                out[pos : pos + ov] = out[pos : pos + ov] * fade_out[:ov] + seg_out[:ov] * fade_in[:ov]
+                if len(seg_out) > ov:
+                    out[pos + ov : end] = seg_out[ov:]
+            if end >= total_samples:
+                break
+            pos += step_n
+        return out
+
     enc_s, erb_s, df_s = _get_sessions()
     spec, orig_len = _stft(mono_48k)
     t_steps = spec.shape[0]
@@ -236,40 +255,68 @@ def _denoise_channel_df3(
 
     m_full = np.empty((t_steps, NB_ERB), dtype=np.float32)
     c_full = np.empty((t_steps, NB_DF, DF_ORDER, 2), dtype=np.float32)
+    cpu_sessions: tuple[Any, Any, Any] | None = None
+
+    def _run_df3_chunk(erb_in: Any, spec_in: Any) -> tuple[Any, Any]:
+        nonlocal cpu_sessions
+        t_chunk = erb_in.shape[2]
+        if cpu_sessions is None:
+            try:
+                with _DML_LOCK:
+                    e0, e1, e2, e3, emb, c0, _ = enc_s.run(None, {"feat_erb": erb_in, "feat_spec": spec_in})
+                    m_res = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0][0, 0]
+                    c_res = df_s.run(None, {"emb": emb, "c0": c0})[0][0].reshape(t_chunk, NB_DF, DF_ORDER, 2)
+                if np.all(np.isfinite(m_res)) and np.all(np.isfinite(c_res)):
+                    return m_res, c_res
+            except Exception:
+                pass
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts.intra_op_num_threads = _CPU_THREADS
+            opts.inter_op_num_threads = 1
+            cpu_sessions = (
+                ort.InferenceSession(str(ENC_PATH), sess_options=opts, providers=["CPUExecutionProvider"]),
+                ort.InferenceSession(str(ERB_DEC_PATH), sess_options=opts, providers=["CPUExecutionProvider"]),
+                ort.InferenceSession(str(DF_DEC_PATH), sess_options=opts, providers=["CPUExecutionProvider"]),
+            )
+        ce, cr, cd = cpu_sessions
+        e0, e1, e2, e3, emb, c0, _ = ce.run(None, {"feat_erb": erb_in, "feat_spec": spec_in})
+        m_res = cr.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0][0, 0]
+        c_res = cd.run(None, {"emb": emb, "c0": c0})[0][0].reshape(t_chunk, NB_DF, DF_ORDER, 2)
+        return m_res, c_res
 
     if t_steps <= chunk_t:
-        with _DML_LOCK:
-            e0, e1, e2, e3, emb, c0, _ = enc_s.run(None, {"feat_erb": f_erb, "feat_spec": f_spec})
-            m_out = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0]
-            coefs_out = df_s.run(None, {"emb": emb, "c0": c0})[0]
-        m_full[:] = m_out[0, 0]
-        c_full[:] = coefs_out[0].reshape(t_steps, NB_DF, DF_ORDER, 2)
+        m_out, c_out = _run_df3_chunk(f_erb, f_spec)
+        m_full[:] = m_out
+        c_full[:] = c_out
         if progress_cb:
             progress_cb(1.0)
     else:
         total_chunks = max(1, (t_steps - chunk_t + step_t - 1) // step_t + 1)
+        fade_in_t = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, overlap_t, dtype=np.float32))))[:, np.newaxis]
+        fade_out_t = 1.0 - fade_in_t
         pos = 0
         idx = 0
         while pos < t_steps:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Đã hủy")
             end = min(t_steps, pos + chunk_t)
-            with _DML_LOCK:
-                e0, e1, e2, e3, emb, c0, _ = enc_s.run(
-                    None,
-                    {"feat_erb": f_erb[:, :, pos:end, :], "feat_spec": f_spec[:, :, pos:end, :]},
-                )
-                m_out = erb_s.run(None, {"emb": emb, "e3": e3, "e2": e2, "e1": e1, "e0": e0})[0][0, 0]
-                coefs_out = df_s.run(None, {"emb": emb, "c0": c0})[0][0].reshape(
-                    end - pos, NB_DF, DF_ORDER, 2
-                )
+            m_out, coefs_out = _run_df3_chunk(f_erb[:, :, pos:end, :], f_spec[:, :, pos:end, :])
             if pos == 0:
                 m_full[pos:end] = m_out
                 c_full[pos:end] = coefs_out
             else:
-                keep_start = overlap_t // 2
-                m_full[pos + keep_start : end] = m_out[keep_start:]
-                c_full[pos + keep_start : end] = coefs_out[keep_start:]
+                ov = min(overlap_t, end - pos)
+                fi = fade_in_t[:ov]
+                fo = fade_out_t[:ov]
+                m_full[pos : pos + ov] = m_full[pos : pos + ov] * fo + m_out[:ov] * fi
+                c_full[pos : pos + ov] = (
+                    c_full[pos : pos + ov] * fo[:, :, np.newaxis, np.newaxis]
+                    + coefs_out[:ov] * fi[:, :, np.newaxis, np.newaxis]
+                )
+                if (end - pos) > ov:
+                    m_full[pos + ov : end] = m_out[ov:]
+                    c_full[pos + ov : end] = coefs_out[ov:]
             idx += 1
             if progress_cb:
                 progress_cb(min(1.0, idx / total_chunks))
@@ -378,6 +425,21 @@ def _encode_48k_wav(audio_lr: Any, dest_wav: Path, channels: int) -> Path:
     return dest_wav
 
 
+def _probe_duration_sec(source: Path) -> float:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return 0.0
+    try:
+        res = subprocess.run(
+            [ffprobe, "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(source)],
+            capture_output=True, text=True, creationflags=_SUBPROCESS_FLAGS,
+        )
+        return max(0.0, float((res.stdout or "").strip()))
+    except Exception:
+        return 0.0
+
+
 def run_df3(
     source: Path,
     dest_wav: Path,
@@ -392,15 +454,142 @@ def run_df3(
             "Thiếu onnxruntime hoặc models/df3/{enc,erb_dec,df_dec}.onnx để chạy DeepFilterNet3."
         )
     ch = max(1, min(2, int(channels or 2)))
-    pcm = _decode_48k_f32(source, ch)
-    out_channels: list[Any] = []
-    for c_idx in range(ch):
-        def _on_ch(frac: float, ci: int = c_idx) -> None:
-            if progress_cb:
-                progress_cb(min(99.9, ((ci + frac) / ch) * 100.0), "DFNet3")
+    dur = _probe_duration_sec(source)
+    if 0.0 < dur <= 120.0:
+        pcm = _decode_48k_f32(source, ch)
+        out_channels: list[Any] = []
+        for c_idx in range(ch):
+            def _on_ch(frac: float, ci: int = c_idx) -> None:
+                if progress_cb:
+                    progress_cb(min(99.9, ((ci + frac) / ch) * 100.0), "DFNet3")
 
-        out_channels.append(
-            _denoise_channel_df3(pcm[:, c_idx], cancel_event, _on_ch, atten_lim_db=atten_lim_db)
-        )
-    stacked = np.stack(out_channels, axis=1)
-    return _encode_48k_wav(stacked, dest_wav, ch)
+            out_channels.append(
+                _denoise_channel_df3(pcm[:, c_idx], cancel_event, _on_ch, atten_lim_db=atten_lim_db)
+            )
+        stacked = np.stack(out_channels, axis=1)
+        return _encode_48k_wav(stacked, dest_wav, ch)
+
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("Không tìm thấy FFmpeg.")
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    seg_samples = 60 * SR
+    ov_samples = SR
+    step_samples = seg_samples - ov_samples
+    frame_bytes = ch * 4
+    fade_in = (0.5 * (1.0 - np.cos(np.pi * np.linspace(0.0, 1.0, ov_samples, dtype=np.float32))))[:, np.newaxis]
+    fade_out = 1.0 - fade_in
+
+    dec_proc = subprocess.Popen(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(source),
+         "-f", "f32le", "-ac", str(ch), "-ar", str(SR), "pipe:1"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS,
+    )
+    enc_proc = subprocess.Popen(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+         "-f", "f32le", "-ar", str(SR), "-ac", str(ch), "-i", "pipe:0",
+         "-c:a", "pcm_f32le", "-rf64", "auto", str(dest_wav)],
+        stdin=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_SUBPROCESS_FLAGS,
+    )
+
+    def _read_exact_frames(pipe: Any, n_frames: int) -> bytes:
+        want = n_frames * frame_bytes
+        buf = bytearray()
+        while len(buf) < want:
+            chunk = pipe.read(want - len(buf))
+            if not chunk:
+                break
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _write_frames(pipe: Any, arr: Any) -> None:
+        arr_f32 = np.ascontiguousarray(arr, dtype="<f4")
+        block = 65536
+        for s in range(0, len(arr_f32), block):
+            pipe.write(arr_f32[s : s + block].tobytes())
+
+    total_est = max(1, int(dur * SR)) if dur > 0.0 else 0
+    processed_samples = 0
+    prev_tail: Any = None
+    in_overlap: Any = None
+
+    try:
+        assert dec_proc.stdout is not None and enc_proc.stdin is not None
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Đã hủy")
+            need = seg_samples if in_overlap is None else step_samples
+            raw = _read_exact_frames(dec_proc.stdout, need)
+            usable = (len(raw) // frame_bytes) * frame_bytes
+            new_pcm = np.frombuffer(raw[:usable], dtype="<f4").reshape(-1, ch) if usable else np.zeros((0, ch), dtype=np.float32)
+
+            if in_overlap is None:
+                win_pcm = new_pcm
+                eof = len(new_pcm) < need
+            else:
+                if len(new_pcm) == 0:
+                    if prev_tail is not None and len(prev_tail):
+                        _write_frames(enc_proc.stdin, prev_tail)
+                        prev_tail = None
+                    break
+                win_pcm = np.concatenate([in_overlap, new_pcm], axis=0)
+                eof = len(new_pcm) < step_samples
+
+            if len(win_pcm) == 0:
+                break
+
+            out_cols = []
+            for c_idx in range(ch):
+                out_cols.append(_denoise_channel_df3(win_pcm[:, c_idx], cancel_event, None, atten_lim_db=atten_lim_db))
+            win_out = np.stack(out_cols, axis=1)
+
+            if prev_tail is None:
+                if eof or len(win_out) <= ov_samples:
+                    _write_frames(enc_proc.stdin, win_out)
+                else:
+                    _write_frames(enc_proc.stdin, win_out[:-ov_samples])
+                    prev_tail = win_out[-ov_samples:].copy()
+            else:
+                ov = min(ov_samples, len(prev_tail), len(win_out))
+                blended = prev_tail[:ov] * fade_out[:ov] + win_out[:ov] * fade_in[:ov]
+                _write_frames(enc_proc.stdin, blended)
+                if eof:
+                    if len(win_out) > ov:
+                        _write_frames(enc_proc.stdin, win_out[ov:])
+                    prev_tail = None
+                elif len(win_out) > ov + ov_samples:
+                    _write_frames(enc_proc.stdin, win_out[ov:-ov_samples])
+                    prev_tail = win_out[-ov_samples:].copy()
+                else:
+                    prev_tail = win_out[ov:].copy()
+
+            if eof:
+                break
+            in_overlap = win_pcm[-ov_samples:].copy()
+            processed_samples += len(new_pcm)
+            if progress_cb and total_est > 0:
+                progress_cb(min(99.0, (processed_samples / total_est) * 100.0), "DFNet3")
+
+        if prev_tail is not None and len(prev_tail):
+            _write_frames(enc_proc.stdin, prev_tail)
+        enc_proc.stdin.close()
+        dec_err = dec_proc.stderr.read().decode("utf-8", "replace").strip() if dec_proc.stderr else ""
+        enc_err = enc_proc.stderr.read().decode("utf-8", "replace").strip() if enc_proc.stderr else ""
+        dec_rc = dec_proc.wait()
+        enc_rc = enc_proc.wait()
+        if dec_rc != 0:
+            raise RuntimeError(dec_err or "FFmpeg decode DFNet3 thất bại")
+        if enc_rc != 0 or not dest_wav.is_file():
+            raise RuntimeError(enc_err or "FFmpeg encode WAV DFNet3 thất bại")
+        if progress_cb:
+            progress_cb(100.0, "DFNet3")
+        return dest_wav
+    except Exception:
+        for p in (dec_proc, enc_proc):
+            try:
+                p.kill()
+                p.wait()
+            except Exception:
+                pass
+        dest_wav.unlink(missing_ok=True)
+        raise

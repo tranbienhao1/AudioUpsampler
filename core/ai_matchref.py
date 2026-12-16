@@ -32,41 +32,69 @@ def _probe_duration(path: Path) -> float:
 
 def _decode_mid_48k_stereo(path: Path, ffmpeg: str, duration_hint: float = 0.0) -> np.ndarray:
     dur = duration_hint if duration_hint > 0.0 else _probe_duration(path)
-    cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error"]
-    if dur > 60.0:
-        cmd += ["-ss", f"{max(0.0, dur * 0.5 - 22.5):.2f}", "-t", "45"]
-    elif dur > 0.0:
-        cmd += ["-t", f"{min(45.0, dur):.2f}"]
-    cmd += ["-i", str(path), "-map", "0:a:0", "-vn", "-ar", str(_SR), "-ac", "2", "-f", "f32le", "pipe:1"]
-    res = subprocess.run(cmd, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
-    if res.returncode or not res.stdout:
-        raise RuntimeError(f"Không đọc được âm thanh từ {path.name} để khớp bài mẫu.")
-    pcm = np.frombuffer(res.stdout, dtype=np.float32)
+    if dur > 90.0:
+        chunks = []
+        for frac in (0.25, 0.50, 0.75):
+            ss = max(0.0, dur * frac - 10.0)
+            res = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-ss", f"{ss:.2f}", "-t", "20",
+                 "-i", str(path), "-map", "0:a:0", "-vn", "-ar", str(_SR), "-ac", "2", "-f", "f32le", "pipe:1"],
+                capture_output=True, creationflags=_SUBPROCESS_FLAGS,
+            )
+            if res.returncode == 0 and res.stdout:
+                chunks.append(np.frombuffer(res.stdout, dtype=np.float32))
+        pcm = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+    else:
+        cmd = [ffmpeg, "-hide_banner", "-nostdin", "-v", "error"]
+        if dur > 60.0:
+            cmd += ["-ss", f"{max(0.0, dur * 0.5 - 22.5):.2f}", "-t", "45"]
+        elif dur > 0.0:
+            cmd += ["-t", f"{min(45.0, dur):.2f}"]
+        cmd += ["-i", str(path), "-map", "0:a:0", "-vn", "-ar", str(_SR), "-ac", "2", "-f", "f32le", "pipe:1"]
+        res = subprocess.run(cmd, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
+        if res.returncode or not res.stdout:
+            raise RuntimeError(f"Không đọc được âm thanh từ {path.name} để khớp bài mẫu.")
+        pcm = np.frombuffer(res.stdout, dtype=np.float32)
     frames = len(pcm) // 2
     if frames < 8192:
         raise ValueError(f"Tệp {path.name} quá ngắn để phân tích tham chiếu.")
     return pcm[: frames * 2].reshape(frames, 2)
 
 
-def _welch_24_bands(stereo: np.ndarray, centers: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """Return (24-band power dB, stereo side/mid ratio, broadband RMS dB)."""
-    mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
-    side = 0.5 * (stereo[:, 0] - stereo[:, 1])
-    mid_rms = float(np.sqrt(np.mean(mid * mid))) + 1e-12
-    side_rms = float(np.sqrt(np.mean(side * side))) + 1e-12
-    ms_ratio = side_rms / mid_rms
-    rms_db = 20.0 * math.log10(mid_rms)
-
+def _welch_32_bands(stereo: np.ndarray, centers: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Return (32-band active loudest-50% power dB, stereo side/mid ratio, active RMS dB)."""
     nfft = 8192
     hop = nfft // 2
     win = np.hanning(nfft).astype(np.float32)
-    acc = np.zeros(nfft // 2 + 1, dtype=np.float64)
-    cnt = 0
-    for start in range(0, len(mid) - nfft + 1, hop):
-        seg = mid[start : start + nfft] * win
-        acc += np.abs(np.fft.rfft(seg)) ** 2
-        cnt += 1
-    psd_db = 10.0 * np.log10(np.maximum(acc / max(cnt, 1), 1e-18))
+    if len(stereo) >= nfft:
+        l_frames = np.lib.stride_tricks.sliding_window_view(stereo[:, 0], nfft)[::hop] * win
+        r_frames = np.lib.stride_tricks.sliding_window_view(stereo[:, 1], nfft)[::hop] * win
+        # Weight toward loudest 50% active frames (Matchering loudest-piece philosophy)
+        frame_energy = 0.5 * (np.mean(l_frames ** 2, axis=1) + np.mean(r_frames ** 2, axis=1))
+        thresh = float(np.percentile(frame_energy, 50))
+        active = frame_energy >= max(thresh, 1e-12)
+        if not np.any(active):
+            active = np.ones(len(frame_energy), dtype=bool)
+        l_act = l_frames[active]
+        r_act = r_frames[active]
+        psd = 0.5 * (
+            np.mean(np.abs(np.fft.rfft(l_act, axis=1)) ** 2, axis=0)
+            + np.mean(np.abs(np.fft.rfft(r_act, axis=1)) ** 2, axis=0)
+        )
+        mid_act = 0.5 * (l_act + r_act)
+        side_act = 0.5 * (l_act - r_act)
+        mid_rms = float(np.sqrt(np.mean(mid_act * mid_act))) + 1e-12
+        side_rms = float(np.sqrt(np.mean(side_act * side_act))) + 1e-12
+    else:
+        mid = 0.5 * (stereo[:, 0] + stereo[:, 1])
+        side = 0.5 * (stereo[:, 0] - stereo[:, 1])
+        mid_rms = float(np.sqrt(np.mean(mid * mid))) + 1e-12
+        side_rms = float(np.sqrt(np.mean(side * side))) + 1e-12
+        psd = np.full(nfft // 2 + 1, 1e-18, dtype=np.float64)
+
+    ms_ratio = side_rms / mid_rms
+    rms_db = 20.0 * math.log10(mid_rms)
+    psd_db = 10.0 * np.log10(np.maximum(psd, 1e-18))
     freqs = np.fft.rfftfreq(nfft, d=1.0 / float(_SR))
 
     edges = np.geomspace(28.0, 21000.0, len(centers) + 1)
@@ -99,19 +127,19 @@ def compute_reference_match(
         src_pcm = f_src.result()
         ref_pcm = f_ref.result()
 
-    centers = np.geomspace(35.0, 18000.0, 24)
-    src_bands, src_ms, src_rms = _welch_24_bands(src_pcm, centers)
-    ref_bands, ref_ms, ref_rms = _welch_24_bands(ref_pcm, centers)
+    centers = np.geomspace(35.0, 18000.0, 32)
+    src_bands, src_ms, src_rms = _welch_32_bands(src_pcm, centers)
+    ref_bands, ref_ms, ref_rms = _welch_32_bands(ref_pcm, centers)
 
     norm_mask = (centers >= 100.0) & (centers <= 10000.0)
     src_norm = src_bands - float(np.mean(src_bands[norm_mask]))
     ref_norm = ref_bands - float(np.mean(ref_bands[norm_mask]))
     delta = ref_norm - src_norm
 
-    # Smooth twice with [0.25, 0.5, 0.25] kernel to avoid sharp EQ ringing
-    kernel = np.array([0.25, 0.5, 0.25], dtype=np.float64)
+    # Smooth twice with 5-tap Gaussian kernel across log-frequency bands
+    kernel = np.array([0.06, 0.24, 0.40, 0.24, 0.06], dtype=np.float64)
     for _ in range(2):
-        padded = np.pad(delta, (1, 1), mode="edge")
+        padded = np.pad(delta, (2, 2), mode="edge")
         delta = np.convolve(padded, kernel, mode="valid")
 
     # Taper smoothly to 0 dB at sub-bass <= 35 Hz and ultra-high >= 16.5 kHz

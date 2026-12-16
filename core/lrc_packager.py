@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,6 +23,7 @@ _SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _LRCLIB_BASE = "https://lrclib.net"
 _USER_AGENT = "AudioUpsampler v1.6.0 (https://github.com/tranbienhao1/AudioUpsampler)"
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_INVISIBLE_CHARS = re.compile(r"[\u115f\u1160\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0]+")
 _TITLE_NOISE_RE = re.compile(
     r"\s*(?:\(|\[)(?:official\s*(?:music\s*)?(?:video|mv|audio|visualizer|lyric\s*video)|"
     r"lyrics?|audio|mv|hd|4k|8k|remastered?|live|explicit|clean|prod\.?[^\)\]]*)(?:\)|\])",
@@ -34,7 +37,8 @@ _HAS_FEAT_RE = re.compile(r"\b(?:feat\.?|ft\.?|featuring)\b", re.IGNORECASE)
 
 def sanitize_name(text: str) -> str:
     """Sanitize a string into a safe Windows file/folder name."""
-    cleaned = _INVALID_WIN_CHARS.sub(" ", (text or "").strip())
+    cleaned = _INVISIBLE_CHARS.sub("", (text or "")).strip()
+    cleaned = _INVALID_WIN_CHARS.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return cleaned or "Unknown Track"
 
@@ -183,27 +187,64 @@ def _lrclib_get(path: str, params: dict[str, str]) -> Any:
     return None
 
 
+def _norm_match_text(text: str) -> str:
+    """Normalize text for strict LRCLIB matching (lowercase, strip diacritics & punctuation)."""
+    raw = unicodedata.normalize("NFKD", (text or "").lower())
+    no_marks = "".join(ch for ch in raw if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", no_marks).strip()
+
+
+def _text_similarity(a: str, b: str) -> tuple[float, float, bool]:
+    """Return (char_ratio, token_overlap, is_substring) on normalized text."""
+    na = _norm_match_text(a)
+    nb = _norm_match_text(b)
+    if not na or not nb:
+        return 0.0, 0.0, False
+    char_ratio = difflib.SequenceMatcher(None, na, nb).ratio()
+    ta = set(na.split())
+    tb = set(nb.split())
+    tok_overlap = len(ta & tb) / float(max(1, min(len(ta), len(tb))))
+    is_sub = (len(na) >= 4 and na in nb) or (len(nb) >= 4 and nb in na)
+    return char_ratio, tok_overlap, is_sub
+
+
 def _score_candidate(rec: dict[str, Any], title: str, artist: str, duration: float) -> float:
-    """Rank LRCLIB search candidates by synced lyrics availability, duration match, and text match."""
-    score = 0.0
-    if rec.get("syncedLyrics"):
-        score += 100.0
-    elif rec.get("plainLyrics"):
-        score += 40.0
-    else:
+    """Strictly validate & rank LRCLIB candidates by title, artist, and duration similarity."""
+    if not (rec.get("syncedLyrics") or rec.get("plainLyrics")):
         return -1e9
+
+    cand_title = str(rec.get("trackName") or "")
+    cand_artist = str(rec.get("artistName") or "")
+    t_sim, t_ov, t_sub = _text_similarity(title, cand_title)
+
+    # Strict duration gate when both durations are known
     r_dur = float(rec.get("duration") or 0.0)
+    dur_diff = 0.0
     if duration > 0.0 and r_dur > 0.0:
-        diff = abs(r_dur - duration)
-        score -= diff * 1.5
-        if diff <= 3.0:
+        dur_diff = abs(r_dur - duration)
+        max_dur_diff = max(12.0, duration * 0.15) if artist else max(8.0, duration * 0.12)
+        if dur_diff > max_dur_diff:
+            return -1e9
+
+    # Strict title gate
+    if artist:
+        if t_sim < 0.55 and t_ov < 0.50 and not t_sub:
+            return -1e9
+        a_sim, a_ov, a_sub = _text_similarity(artist, cand_artist)
+        if a_sim < 0.45 and a_ov < 0.50 and not a_sub:
+            return -1e9
+    else:
+        # Without artist metadata, require high title similarity so unrelated tracks never match
+        if t_sim < 0.72 and not (t_sub and t_ov >= 0.75):
+            return -1e9
+        a_sim = 0.0
+
+    score = 100.0 if rec.get("syncedLyrics") else 40.0
+    score += t_sim * 30.0 + a_sim * 20.0
+    if duration > 0.0 and r_dur > 0.0:
+        score -= dur_diff * 1.5
+        if dur_diff <= 3.0:
             score += 20.0
-    t_l = (rec.get("trackName") or "").lower()
-    a_l = (rec.get("artistName") or "").lower()
-    if title.lower() in t_l or t_l in title.lower():
-        score += 15.0
-    if artist and (artist.lower() in a_l or a_l in artist.lower()):
-        score += 15.0
     return score
 
 
@@ -250,7 +291,7 @@ def fetch_lrclib_lyrics(
                     best = item
             if best is not None and best.get("syncedLyrics"):
                 break
-    if best is None:
+    if best is None or best_score <= 0.0:
         return None, None, None
     return best.get("syncedLyrics"), best.get("plainLyrics"), best
 
@@ -340,7 +381,7 @@ def find_rar_exe() -> str | None:
 
 
 def extract_cover_jpg(audio_path: Path, dest_jpg: Path, ffmpeg: str) -> bool:
-    """Extract embedded cover art stream to cover.jpg (copying JPEG or encoding PNG/WebP to 4:4:4 JPEG)."""
+    """Extract embedded or sibling cover art to cover.jpg (4:4:4 JPEG)."""
     if not audio_path.is_file():
         return False
     cmd_copy = [
@@ -355,7 +396,21 @@ def extract_cover_jpg(audio_path: Path, dest_jpg: Path, ffmpeg: str) -> bool:
         "-i", str(audio_path), "-map", "0:v:0", "-frames:v", "1", "-pix_fmt", "yuvj444p", "-q:v", "2", str(dest_jpg),
     ]
     r2 = subprocess.run(cmd_enc, capture_output=True, creationflags=_SUBPROCESS_FLAGS)
-    return r2.returncode == 0 and dest_jpg.is_file() and dest_jpg.stat().st_size > 0
+    if r2.returncode == 0 and dest_jpg.is_file() and dest_jpg.stat().st_size > 0:
+        return True
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        cand = audio_path.with_suffix(ext)
+        if cand.is_file() and cand.stat().st_size > 0:
+            if ext in {".jpg", ".jpeg"}:
+                shutil.copy2(cand, dest_jpg)
+                return True
+            r3 = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", str(cand), "-pix_fmt", "yuvj444p", "-q:v", "2", str(dest_jpg)],
+                capture_output=True, creationflags=_SUBPROCESS_FLAGS,
+            )
+            if r3.returncode == 0 and dest_jpg.is_file() and dest_jpg.stat().st_size > 0:
+                return True
+    return False
 
 
 def prefetch_track_lyrics(
@@ -380,6 +435,7 @@ def package_track_to_rar(
     output_dir: Path,
     *,
     source_path: Path | None = None,
+    vocal_path: Path | None = None,
     overwrite: bool = False,
     prefetched: tuple[dict[str, Any], str | None, str | None, dict[str, Any] | None] | None = None,
 ) -> tuple[Path, str]:
@@ -406,8 +462,18 @@ def package_track_to_rar(
         clean_t = clean_track_title(str(rec.get("trackName") or title))
         pkg_name = sanitize_name(f"{clean_t} - {artist}")
 
+    ai_lrc: str | None = None
     if not synced and not plain:
         yt_sub_lrc, sub_files = find_sidecar_sub_lrc(source_path)
+    if not synced and not plain and not yt_sub_lrc:
+        try:
+            import ai_whisper
+
+            if ai_whisper.is_available():
+                w_src = vocal_path if (vocal_path is not None and vocal_path.is_file()) else (source_path or audio_path)
+                ai_lrc = ai_whisper.transcribe_to_lrc(w_src, title=title, artist=artist) or None
+        except Exception:
+            ai_lrc = None
 
     rar_exe = find_rar_exe()
     ext = ".rar" if rar_exe else ".zip"
@@ -438,6 +504,9 @@ def package_track_to_rar(
         elif yt_sub_lrc and yt_sub_lrc.strip():
             (inner_dir / f"{pkg_name}.lrc").write_text(yt_sub_lrc, encoding="utf-8")
             parts_tag.append("lrc-yt")
+        elif ai_lrc and ai_lrc.strip():
+            (inner_dir / f"{pkg_name}.lrc").write_text(ai_lrc, encoding="utf-8")
+            parts_tag.append("lrc-ai")
 
         cover_ok = False
         if ffmpeg:

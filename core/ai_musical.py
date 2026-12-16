@@ -9,17 +9,18 @@ import numpy as np
 
 
 def _write_stereo_wav(dest: Path, audio: np.ndarray, sample_rate: int = 48000) -> Path:
-    """Write a stereo float32 array (N, 2) clipped to [-1, 1] as 16-bit PCM WAV."""
+    """Write a stereo float32 array (N, 2) clipped to [-1, 1] as 24-bit PCM WAV."""
     arr = np.asarray(audio, dtype=np.float32)
     if arr.ndim != 2 or arr.shape[1] != 2:
         raise ValueError(f"Expected stereo array (N, 2), got {arr.shape}")
-    pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+    scaled = np.rint(np.clip(arr, -1.0, 1.0) * 8388607.0).astype("<i4").reshape(-1)
+    pcm = scaled.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
     dest.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(dest), "wb") as wf:
         wf.setnchannels(2)
-        wf.setsampwidth(2)
+        wf.setsampwidth(3)
         wf.setframerate(int(sample_rate))
-        wf.writeframes(pcm.tobytes())
+        wf.writeframes(pcm)
     return dest
 
 
@@ -140,9 +141,10 @@ def compute_musical_profile(
     channels: int,
     duration_sec: float,
     has_stem_ai: bool,
+    auto_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute adaptive warmth, space, stereo width, and stem usage for auto mode."""
-    if channels != 2 or stats.get("is_noisy_speech"):
+    if (auto_plan and auto_plan.get("is_studio_clean")) or channels != 2 or stats.get("is_noisy_speech") or stats.get("is_speech_tag"):
         return {"enabled": False}
 
     side_mid_db = float(stats.get("side_mid_db", -9.0))
@@ -155,7 +157,7 @@ def compute_musical_profile(
     r_md = float(stats.get("rms_mid_db", -25.0))
     r_hi = float(stats.get("rms_high_db", -30.0))
 
-    is_acoustic_dynamic = bool(lufs <= -17.5 and tp_db <= -4.0)
+    is_acoustic_dynamic = bool((lufs <= -17.5 and tp_db <= -4.0) or stats.get("is_classical_tag"))
 
     if side_mid_db < -11.0:
         vocal_wet, inst_wet, full_wet, stereo_slev = 0.13, 0.07, 0.065, 1.22
@@ -185,9 +187,19 @@ def compute_musical_profile(
         use_glue = bool(plr_db >= 10.5 and lra_lu >= 5.0 and duration_sec <= 900.0)
         use_lowmid_clean = bool(r_md > -65.0 and r_lo >= r_md - 1.0 and r_lo <= r_md + 5.5)
         use_clarity = plr_db < 13.0
-        use_stems = bool(has_stem_ai and duration_sec <= 900.0)
+        use_stems = bool(has_stem_ai and duration_sec <= 900.0 and not (auto_plan and auto_plan.get("skip_vocal_stems")))
         use_softclip = True
         mb_split_hz = 180 if phase_corr < 0.62 else 150
+
+        genre = str((auto_plan or {}).get("genre_hint", "") or "")
+        if genre in {"electronic", "hiphop"}:
+            mb_split_hz = 130
+            vocal_wet = min(vocal_wet, 0.06)
+        elif genre == "rock":
+            use_glue = True
+            stereo_slev = max(stereo_slev, 1.08)
+        elif genre in {"pop", "vocal"}:
+            vocal_wet = max(vocal_wet, 0.10)
 
     use_deharsh = bool(not is_acoustic_dynamic and r_md > -65.0 and r_hi > r_md - 2.5)
     is_bright_mix = bool(r_md > -65.0 and r_hi > r_md - 4.0)

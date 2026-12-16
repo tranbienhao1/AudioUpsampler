@@ -1,0 +1,7 @@
+torch>=2.2.0
+torchaudio>=2.2.0
+onnx>=1.16.0
+onnxruntime>=1.18.0
+onnxscript>=0.1.0
+numpy>=1.26.0
+tqdm>=4.66.0
