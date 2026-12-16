@@ -22,6 +22,7 @@ for _p in (str(_ROOT_DIR), _CORE_DIR):
         sys.path.insert(0, _p)
 
 from audio_metrics import format_audio_inspection
+import colab_client
 import smart_album_seq
 import smart_archive
 import smart_autochapter
@@ -167,6 +168,11 @@ class UpsampleApp(tk.Tk):
         self.auto_monobass_var = tk.BooleanVar(value=False)
         self.analog_warmth_var = tk.StringVar(value="")
         self.ultra_smooth_var = tk.BooleanVar(value=False)
+        self.colab_enabled_var = tk.BooleanVar(value=False)
+        self.colab_url_var = tk.StringVar(value="")
+        self.colab_token_var = tk.StringVar(value="")
+        self.colab_sync_file_var = tk.StringVar(value="")
+        self.colab_auto_shutdown_var = tk.BooleanVar(value=True)
         self.filter_text_var = tk.StringVar(value="")
         self.filter_state_var = tk.StringVar(value="Tất cả")
         self.queue_est_var = tk.StringVar(value="")
@@ -207,6 +213,8 @@ class UpsampleApp(tk.Tk):
         )
         self.watch_btn = ttk.Button(hdr_row, text="Theo dõi thư mục", style="Secondary.TButton", command=self._toggle_watch_folder)
         self.watch_btn.pack(side="right", anchor="n", padx=(0, 6))
+        self.colab_btn = ttk.Button(hdr_row, text="Colab GPU", style="Secondary.TButton", command=self._open_colab_settings_dialog)
+        self.colab_btn.pack(side="right", anchor="n", padx=(0, 6))
 
         # Card 1: Quick Presets (2x4 curated smart workflows)
         preset_card = ttk.LabelFrame(frame, text="Preset nhanh (1-Click)", style="Card.TLabelframe")
@@ -798,6 +806,11 @@ class UpsampleApp(tk.Tk):
             "auto_monobass": bool(self.auto_monobass_var.get()),
             "analog_warmth": self.analog_warmth_var.get(),
             "ultra_smooth": bool(self.ultra_smooth_var.get()),
+            "colab_enabled": bool(self.colab_enabled_var.get()),
+            "colab_url": self.colab_url_var.get(),
+            "colab_token": self.colab_token_var.get(),
+            "colab_sync_file": self.colab_sync_file_var.get(),
+            "colab_auto_shutdown": bool(self.colab_auto_shutdown_var.get()),
             "name_template": self.name_template_var.get(),
             "webhook_url": self.webhook_url_var.get(),
             "post_cmd": self.post_cmd_var.get(),
@@ -819,6 +832,9 @@ class UpsampleApp(tk.Tk):
             ("webhook_url", self.webhook_url_var),
             ("post_cmd", self.post_cmd_var),
             ("analog_warmth", self.analog_warmth_var),
+            ("colab_url", self.colab_url_var),
+            ("colab_token", self.colab_token_var),
+            ("colab_sync_file", self.colab_sync_file_var),
             ("post_action", self.post_action_var),
         ):
             val = data.get(key)
@@ -859,6 +875,8 @@ class UpsampleApp(tk.Tk):
             ("auto_declip", self.auto_declip_var),
             ("auto_monobass", self.auto_monobass_var),
             ("ultra_smooth", self.ultra_smooth_var),
+            ("colab_enabled", self.colab_enabled_var),
+            ("colab_auto_shutdown", self.colab_auto_shutdown_var),
         ):
             val = data.get(key)
             if isinstance(val, bool):
@@ -867,6 +885,7 @@ class UpsampleApp(tk.Tk):
         if isinstance(theme_val, str) and theme_val.lower() in {"light", "dark"}:
             self._theme_mode = theme_val.lower()
             self._apply_ui_colors()
+        self._refresh_colab_button()
         ap_val = data.get("active_preset")
         if isinstance(ap_val, str) and ap_val in QUICK_PRESETS:
             self._active_preset = ap_val
@@ -1966,6 +1985,130 @@ class UpsampleApp(tk.Tk):
         ttk.Button(b_row, text="Lưu", style="Accent.TButton", command=_save_dlg).pack(side="left")
         ttk.Button(b_row, text="Đóng", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=(6, 0))
 
+    def _refresh_colab_button(self) -> None:
+        if hasattr(self, "colab_btn"):
+            if bool(self.colab_enabled_var.get()):
+                self.colab_btn.configure(text="Colab GPU: BẬT", style="ActivePreset.TButton")
+            else:
+                self.colab_btn.configure(text="Colab GPU", style="Secondary.TButton")
+
+    def _resolve_colab_runtime_endpoint(self) -> tuple[str, str]:
+        if not bool(self.colab_enabled_var.get()):
+            return "", ""
+        return colab_client.resolve_colab_endpoint(
+            self.colab_url_var.get(),
+            self.colab_token_var.get(),
+            self.colab_sync_file_var.get(),
+        )
+
+    def _open_colab_settings_dialog(self) -> None:
+        import webbrowser
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Colab GPU Offload (Chạy AI trên Colab & Tự tắt máy ảo)")
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        frm = ttk.Frame(dlg, padding=14)
+        frm.pack(fill="both", expand=True)
+        frm.columnconfigure(1, weight=1)
+
+        en_var = tk.BooleanVar(value=bool(self.colab_enabled_var.get()))
+        auto_sd_var = tk.BooleanVar(value=bool(self.colab_auto_shutdown_var.get()))
+        url_var = tk.StringVar(value=self.colab_url_var.get())
+        tok_var = tk.StringVar(value=self.colab_token_var.get())
+        default_sf = colab_client.find_default_sync_file()
+        sync_var = tk.StringVar(value=self.colab_sync_file_var.get() or (str(default_sf) if default_sf else ""))
+        health_var = tk.StringVar(value="Chưa kiểm tra kết nối Colab.")
+
+        ttk.Checkbutton(
+            frm,
+            text="Bật xử lý AI trên Google Colab GPU (không tốn CPU/RAM máy này)",
+            variable=en_var,
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        ttk.Checkbutton(
+            frm,
+            text="Tự tắt máy ảo Colab ngay khi xử lý & tải xong file về máy",
+            variable=auto_sd_var,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        ttk.Label(frm, text="URL Server (hoặc URL|TOKEN):").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=url_var, width=48).grid(row=2, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
+
+        ttk.Label(frm, text="Bearer Token:").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=tok_var, width=48).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
+
+        ttk.Label(frm, text="File sync Google Drive (tùy chọn):").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=sync_var, width=40).grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=4)
+
+        def _browse_sync() -> None:
+            fn = filedialog.askopenfilename(filetypes=(("JSON", "*.json"), ("Tất cả", "*.*")))
+            if fn:
+                sync_var.set(fn)
+
+        ttk.Button(frm, text="Chọn...", style="Secondary.TButton", command=_browse_sync).grid(row=4, column=2, padx=(6, 0), pady=4)
+        ttk.Label(frm, textvariable=health_var, style="Accent.TLabel", wraplength=540).grid(
+            row=5, column=0, columnspan=3, sticky="w", pady=(6, 4)
+        )
+
+        def _apply_vars() -> None:
+            raw_u, raw_t = colab_client.parse_connection_string(url_var.get(), tok_var.get())
+            if raw_u:
+                url_var.set(raw_u)
+            if raw_t:
+                tok_var.set(raw_t)
+            self.colab_enabled_var.set(bool(en_var.get()))
+            self.colab_url_var.set(url_var.get().strip())
+            self.colab_token_var.set(tok_var.get().strip())
+            self.colab_sync_file_var.set(sync_var.get().strip())
+            self.colab_auto_shutdown_var.set(bool(auto_sd_var.get()))
+            self._refresh_colab_button()
+            self._save_settings()
+
+        def _test_conn() -> None:
+            health_var.set("Đang kiểm tra kết nối tới Colab GPU Server...")
+
+            def _bg() -> None:
+                try:
+                    u, t = colab_client.resolve_colab_endpoint(url_var.get(), tok_var.get(), sync_var.get())
+                    if not u:
+                        raise ValueError("Chưa nhập URL Colab hoặc file server_url.json.")
+                    info = colab_client.check_health(u, t)
+                    msg = f"Kết nối OK | GPU: {info.get('gpu', '?')} | {info.get('models_ready', '')}"
+                except Exception as exc:
+                    msg = f"Lỗi: {exc}"
+                try:
+                    self.after(0, lambda m=msg: health_var.set(m))
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg, daemon=True).start()
+
+        def _shutdown_now() -> None:
+            try:
+                u, t = colab_client.resolve_colab_endpoint(url_var.get(), tok_var.get(), sync_var.get())
+                ok_sd = colab_client.request_shutdown(u, t, delay_sec=0.5, reason="manual_ui")
+                health_var.set("Đã gửi lệnh tắt máy ảo Colab." if ok_sd else "Không gửi được lệnh tắt Colab.")
+            except Exception as exc:
+                health_var.set(f"Lỗi: {exc}")
+
+        b_row = ttk.Frame(frm)
+        b_row.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        ttk.Button(
+            b_row,
+            text="Mở Notebook Colab",
+            style="Secondary.TButton",
+            command=lambda: webbrowser.open(colab_client.COLAB_NOTEBOOK_URL),
+        ).pack(side="left")
+        ttk.Button(b_row, text="Kiểm tra kết nối", style="Secondary.TButton", command=_test_conn).pack(side="left", padx=(6, 0))
+        ttk.Button(b_row, text="Tắt Colab ngay", style="Secondary.TButton", command=_shutdown_now).pack(side="left", padx=(6, 0))
+        ttk.Button(b_row, text="Đóng", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
+        ttk.Button(
+            b_row,
+            text="Lưu",
+            style="Accent.TButton",
+            command=lambda: (_apply_vars(), self.status_var.set("Đã lưu cấu hình Colab GPU Server."), dlg.destroy()),
+        ).pack(side="right", padx=(0, 6))
+
     def _dispatch_post_notifications(self, summary: str, ok: int, skip: int, err_cnt: int, total_mb: float, elapsed_sec: float, out_dir: Path | None) -> None:
         if self._cancel_event.is_set():
             return
@@ -2835,6 +2978,12 @@ class UpsampleApp(tk.Tk):
         next_dl_fut: Any = None
         smart_system.cleanup_orphan_part_files(target_dir)
         smart_system.prevent_sleep(True)
+        colab_url, colab_tok = ("", "")
+        if bool(self.colab_enabled_var.get()):
+            try:
+                colab_url, colab_tok = self._resolve_colab_runtime_endpoint()
+            except Exception as exc:
+                err.append(f"Colab: {exc}")
         try:
             for u_idx, url in enumerate(urls):
                 if self._cancel_event.is_set():
@@ -2982,39 +3131,58 @@ class UpsampleApp(tk.Tk):
                                 eff_warmth = str(ov.get("analog_warmth", eff_warmth))
                                 eff_ultra_smooth = bool(ov.get("ultra_smooth", eff_ultra_smooth))
                                 rule_tag = f"Rule({rname})"
-                        dest = upsample_with_smart_retry(
-                            mp3_path, target_dir, rate, overwrite, eff_clean, eff_norm, notes, eff_fmt,
-                            smart_retry=bool(self.smart_retry_var.get()),
-                            cancel_event=self._cancel_event,
-                            proc_registry=self._active_procs,
-                            proc_lock=self._proc_lock,
-                            progress_cb=on_up,
-                            skip_existing=resume,
-                            export_stems=export_stems,
-                            ai_shifts=ai_shifts,
-                            reference=ref_path,
-                            package_rar=package_rar,
-                            target_lufs=eff_lufs,
-                            trim_silence=bool(self.trim_silence_var.get()),
-                            run_qa=bool(self.qa_var.get()),
-                            smart_organize=bool(self.smart_org_var.get()),
-                            auto_cover=bool(self.auto_cover_var.get()),
-                            auto_bpm_key=eff_bpm,
-                            companion_format=self._companion_key(),
-                            auto_lyrics=bool(self.auto_lyrics_var.get()),
-                            name_template=self.name_template_var.get().strip(),
-                            auto_quarantine=bool(self.auto_quarantine_var.get()),
-                            auto_fade=eff_fade,
-                            fix_tags=eff_fix_tags,
-                            auto_stereo_fix=bool(self.auto_stereo_fix_var.get()),
-                            auto_mood_tag=bool(self.auto_mood_tag_var.get()),
-                            podcast_polish=eff_pod,
-                            auto_dehum=eff_dehum,
-                            auto_declip=eff_declip,
-                            auto_monobass=eff_mono,
-                            analog_warmth=eff_warmth,
-                            ultra_smooth=eff_ultra_smooth,
-                        )
+                        if colab_url:
+                            dest = colab_client.offload_upsample(
+                                mp3_path, target_dir, colab_url, colab_tok,
+                                sample_rate=rate, overwrite=overwrite, clean=eff_clean,
+                                normalize=eff_norm, info_out=notes, output_format=eff_fmt,
+                                cancel_event=self._cancel_event, progress_cb=on_up,
+                                skip_existing=resume, ai_shifts=ai_shifts, reference=ref_path,
+                                package_rar=package_rar, target_lufs=eff_lufs,
+                                trim_silence=bool(self.trim_silence_var.get()),
+                                run_qa=bool(self.qa_var.get()), auto_fade=eff_fade,
+                                fix_tags=eff_fix_tags,
+                                auto_stereo_fix=bool(self.auto_stereo_fix_var.get()),
+                                auto_mood_tag=bool(self.auto_mood_tag_var.get()),
+                                podcast_polish=eff_pod, auto_dehum=eff_dehum,
+                                auto_declip=eff_declip, auto_monobass=eff_mono,
+                                analog_warmth=eff_warmth, ultra_smooth=eff_ultra_smooth,
+                                auto_bpm_key=eff_bpm,
+                            )
+                        else:
+                            dest = upsample_with_smart_retry(
+                                mp3_path, target_dir, rate, overwrite, eff_clean, eff_norm, notes, eff_fmt,
+                                smart_retry=bool(self.smart_retry_var.get()),
+                                cancel_event=self._cancel_event,
+                                proc_registry=self._active_procs,
+                                proc_lock=self._proc_lock,
+                                progress_cb=on_up,
+                                skip_existing=resume,
+                                export_stems=export_stems,
+                                ai_shifts=ai_shifts,
+                                reference=ref_path,
+                                package_rar=package_rar,
+                                target_lufs=eff_lufs,
+                                trim_silence=bool(self.trim_silence_var.get()),
+                                run_qa=bool(self.qa_var.get()),
+                                smart_organize=bool(self.smart_org_var.get()),
+                                auto_cover=bool(self.auto_cover_var.get()),
+                                auto_bpm_key=eff_bpm,
+                                companion_format=self._companion_key(),
+                                auto_lyrics=bool(self.auto_lyrics_var.get()),
+                                name_template=self.name_template_var.get().strip(),
+                                auto_quarantine=bool(self.auto_quarantine_var.get()),
+                                auto_fade=eff_fade,
+                                fix_tags=eff_fix_tags,
+                                auto_stereo_fix=bool(self.auto_stereo_fix_var.get()),
+                                auto_mood_tag=bool(self.auto_mood_tag_var.get()),
+                                podcast_polish=eff_pod,
+                                auto_dehum=eff_dehum,
+                                auto_declip=eff_declip,
+                                auto_monobass=eff_mono,
+                                analog_warmth=eff_warmth,
+                                ultra_smooth=eff_ultra_smooth,
+                            )
                         if dest is not None and rule_tag and notes:
                             notes[0] = f"{rule_tag}, {notes[0]}"
                         if dest is None:
@@ -3072,6 +3240,9 @@ class UpsampleApp(tk.Tk):
             f"{'Đã hủy. ' if self._cancel_event.is_set() else ''}"
             f"Xong trong {elapsed:.1f}s ({total_urls} link): tải {dl_count} MP3, upsample {ok} thành công, {skip} bỏ qua, {len(err)} lỗi."
         )
+        if colab_url and ok > 0 and not self._cancel_event.is_set() and bool(self.colab_auto_shutdown_var.get()):
+            if colab_client.request_shutdown(colab_url, colab_tok, delay_sec=1.5, reason="yt_batch_complete"):
+                summary += "\nColab GPU: Đã gửi lệnh tự tắt máy ảo Colab."
         if total_urls >= 2 and target_dir.exists():
             rpt = _write_batch_report(target_dir, summary, ok_lines, skip_lines, err)
             smart_report.write_html_batch_report(target_dir, summary, ok_items, skip_lines, err)
@@ -3146,6 +3317,13 @@ class UpsampleApp(tk.Tk):
         prog_lock = threading.Lock()
         last_ui = [0.0]
 
+        batch_colab_url, batch_colab_tok = ("", "")
+        if bool(self.colab_enabled_var.get()):
+            try:
+                batch_colab_url, batch_colab_tok = self._resolve_colab_runtime_endpoint()
+            except Exception as exc:
+                err.append(f"Colab: {exc}")
+
         def run_one(pos_idx: int, row_idx: int, src: Path, root_dir: Path | None) -> tuple[Path | None, list[str], float]:
             if not self._batch_gate.wait_if_paused(self._cancel_event):
                 raise InterruptedError("Đã hủy.")
@@ -3206,39 +3384,58 @@ class UpsampleApp(tk.Tk):
                     eff_warmth = str(ov.get("analog_warmth", eff_warmth))
                     eff_ultra_smooth = bool(ov.get("ultra_smooth", eff_ultra_smooth))
                     rule_tag = f"Rule({rname})"
-            dest = upsample_with_smart_retry(
-                src, target_out, rate, overwrite, eff_clean, eff_norm, notes, eff_fmt,
-                smart_retry=bool(self.smart_retry_var.get()),
-                cancel_event=self._cancel_event,
-                proc_registry=self._active_procs,
-                proc_lock=self._proc_lock,
-                progress_cb=on_prog,
-                skip_existing=resume,
-                export_stems=export_stems,
-                ai_shifts=ai_shifts,
-                reference=ref_path,
-                package_rar=package_rar,
-                target_lufs=eff_lufs,
-                trim_silence=bool(self.trim_silence_var.get()),
-                run_qa=bool(self.qa_var.get()),
-                smart_organize=bool(self.smart_org_var.get()),
-                auto_cover=bool(self.auto_cover_var.get()),
-                auto_bpm_key=eff_bpm,
-                companion_format=self._companion_key(),
-                auto_lyrics=bool(self.auto_lyrics_var.get()),
-                name_template=self.name_template_var.get().strip(),
-                auto_quarantine=bool(self.auto_quarantine_var.get()),
-                auto_fade=eff_fade,
-                fix_tags=eff_fix_tags,
-                auto_stereo_fix=bool(self.auto_stereo_fix_var.get()),
-                auto_mood_tag=bool(self.auto_mood_tag_var.get()),
-                podcast_polish=eff_pod,
-                auto_dehum=eff_dehum,
-                auto_declip=eff_declip,
-                auto_monobass=eff_mono,
-                analog_warmth=eff_warmth,
-                ultra_smooth=eff_ultra_smooth,
-            )
+            if batch_colab_url:
+                dest = colab_client.offload_upsample(
+                    src, target_out, batch_colab_url, batch_colab_tok,
+                    sample_rate=rate, overwrite=overwrite, clean=eff_clean,
+                    normalize=eff_norm, info_out=notes, output_format=eff_fmt,
+                    cancel_event=self._cancel_event, progress_cb=on_prog,
+                    skip_existing=resume, ai_shifts=ai_shifts, reference=ref_path,
+                    package_rar=package_rar, target_lufs=eff_lufs,
+                    trim_silence=bool(self.trim_silence_var.get()),
+                    run_qa=bool(self.qa_var.get()), auto_fade=eff_fade,
+                    fix_tags=eff_fix_tags,
+                    auto_stereo_fix=bool(self.auto_stereo_fix_var.get()),
+                    auto_mood_tag=bool(self.auto_mood_tag_var.get()),
+                    podcast_polish=eff_pod, auto_dehum=eff_dehum,
+                    auto_declip=eff_declip, auto_monobass=eff_mono,
+                    analog_warmth=eff_warmth, ultra_smooth=eff_ultra_smooth,
+                    auto_bpm_key=eff_bpm,
+                )
+            else:
+                dest = upsample_with_smart_retry(
+                    src, target_out, rate, overwrite, eff_clean, eff_norm, notes, eff_fmt,
+                    smart_retry=bool(self.smart_retry_var.get()),
+                    cancel_event=self._cancel_event,
+                    proc_registry=self._active_procs,
+                    proc_lock=self._proc_lock,
+                    progress_cb=on_prog,
+                    skip_existing=resume,
+                    export_stems=export_stems,
+                    ai_shifts=ai_shifts,
+                    reference=ref_path,
+                    package_rar=package_rar,
+                    target_lufs=eff_lufs,
+                    trim_silence=bool(self.trim_silence_var.get()),
+                    run_qa=bool(self.qa_var.get()),
+                    smart_organize=bool(self.smart_org_var.get()),
+                    auto_cover=bool(self.auto_cover_var.get()),
+                    auto_bpm_key=eff_bpm,
+                    companion_format=self._companion_key(),
+                    auto_lyrics=bool(self.auto_lyrics_var.get()),
+                    name_template=self.name_template_var.get().strip(),
+                    auto_quarantine=bool(self.auto_quarantine_var.get()),
+                    auto_fade=eff_fade,
+                    fix_tags=eff_fix_tags,
+                    auto_stereo_fix=bool(self.auto_stereo_fix_var.get()),
+                    auto_mood_tag=bool(self.auto_mood_tag_var.get()),
+                    podcast_polish=eff_pod,
+                    auto_dehum=eff_dehum,
+                    auto_declip=eff_declip,
+                    auto_monobass=eff_mono,
+                    analog_warmth=eff_warmth,
+                    ultra_smooth=eff_ultra_smooth,
+                )
             if dest is not None and rule_tag and notes:
                 notes[0] = f"{rule_tag}, {notes[0]}"
             return dest, notes, time.monotonic() - item_t0
@@ -3246,8 +3443,12 @@ class UpsampleApp(tk.Tk):
         if out_dir is not None:
             smart_system.cleanup_orphan_part_files(out_dir)
         smart_system.prevent_sleep(True)
-        safe_workers = smart_throttle.recommend_safe_workers(
-            clean, smart_system.get_available_ram_gb(), _batch_max_workers(clean)
+        safe_workers = (
+            1
+            if batch_colab_url
+            else smart_throttle.recommend_safe_workers(
+                clean, smart_system.get_available_ram_gb(), _batch_max_workers(clean)
+            )
         )
         try:
             with ThreadPoolExecutor(max_workers=safe_workers) as pool:
@@ -3360,6 +3561,10 @@ class UpsampleApp(tk.Tk):
                 local_summary=summary,
             )
             return
+
+        if batch_colab_url and ok > 0 and not self._cancel_event.is_set() and bool(self.colab_auto_shutdown_var.get()):
+            if colab_client.request_shutdown(batch_colab_url, batch_colab_tok, delay_sec=1.5, reason="batch_complete"):
+                summary += "\nColab GPU: Đã gửi lệnh tự tắt máy ảo Colab."
 
         detail = summary if not err else summary + "\n\n" + "\n".join(err[:6])
 

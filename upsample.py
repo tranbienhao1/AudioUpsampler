@@ -221,6 +221,15 @@ def main() -> int:
         action="store_true",
         help="Bật chế độ siêu mượt: lọc đa tầng không bơm nền, resampling độ chính xác cực đại (128-tap/33-bit) và limiter mềm",
     )
+    parser.add_argument("--colab-url", default="", help="URL máy chủ Colab GPU (hoặc dạng URL|TOKEN) để chạy AI trên Colab thay vì máy cục bộ")
+    parser.add_argument("--colab-token", default="", help="Token xác thực Bearer cho Colab GPU Server")
+    parser.add_argument("--colab-sync-file", default="", help="Đường dẫn file server_url.json trên Google Drive để tự lấy link Colab")
+    parser.add_argument(
+        "--colab-auto-shutdown",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Tự tắt máy ảo Colab ngay khi xử lý & tải xong file về máy (mặc định: bật)",
+    )
     parser.add_argument("--album-seq", type=Path, help="Kiểm tra số thứ tự track trong thư mục album (thiếu/trùng số) rồi thoát")
     parser.add_argument("--export-gallery", type=Path, help="Xuất trang nghe nhạc HTML5 chế độ tối (gallery.html) cho thư mục chỉ định rồi thoát")
     parser.add_argument("--export-catalog", type=Path, help="Xuất danh mục kho nhạc (catalog.csv, CATALOG.md, catalog.json) rồi thoát")
@@ -710,10 +719,23 @@ def main() -> int:
             print(harm_msg)
 
         active_rules = smart_rules.load_rules(args.rules_file) if args.auto_rules else None
-        safe_workers = smart_throttle.recommend_safe_workers(
-            args.clean,
-            smart_system.get_available_ram_gb(),
-            _batch_max_workers(args.clean),
+        colab_url, colab_tok = ("", "")
+        if args.colab_url or args.colab_sync_file:
+            import colab_client
+
+            colab_url, colab_tok = colab_client.resolve_colab_endpoint(
+                args.colab_url, args.colab_token, args.colab_sync_file
+            )
+            if colab_url:
+                print(f"Colab GPU Offload: {colab_url}")
+        safe_workers = (
+            1
+            if colab_url
+            else smart_throttle.recommend_safe_workers(
+                args.clean,
+                smart_system.get_available_ram_gb(),
+                _batch_max_workers(args.clean),
+            )
         )
 
         with ThreadPoolExecutor(max_workers=safe_workers) as pool:
@@ -747,42 +769,76 @@ def main() -> int:
                         eff_fix_tags = bool(ov.get("fix_tags", eff_fix_tags))
                         eff_warmth = str(ov.get("analog_warmth", eff_warmth))
                         rule_tag = f"Rule({rname})"
-                dest = upsample_with_smart_retry(
-                    p,
-                    target_out,
-                    args.rate,
-                    args.overwrite,
-                    eff_clean,
-                    eff_norm,
-                    notes,
-                    eff_fmt,
-                    smart_retry=args.smart_retry,
-                    skip_existing=args.resume,
-                    export_stems=args.export_stems,
-                    ai_shifts=args.ai_shifts,
-                    reference=args.reference,
-                    package_rar=args.package_rar,
-                    target_lufs=eff_lufs,
-                    trim_silence=args.trim_silence,
-                    run_qa=args.qa,
-                    smart_organize=args.smart_organize,
-                    auto_cover=args.auto_cover,
-                    auto_bpm_key=eff_bpm,
-                    companion_format=args.companion_format,
-                    auto_lyrics=args.auto_lyrics,
-                    name_template=args.name_template,
-                    auto_quarantine=args.auto_quarantine,
-                    auto_fade=eff_fade,
-                    fix_tags=eff_fix_tags,
-                    auto_stereo_fix=args.auto_stereo_fix,
-                    auto_mood_tag=args.auto_mood_tag,
-                    podcast_polish=eff_pod,
-                    auto_dehum=eff_dehum,
-                    auto_declip=eff_declip,
-                    auto_monobass=eff_mono,
-                    analog_warmth=eff_warmth,
-                    ultra_smooth=bool(args.ultra_smooth),
-                )
+                if colab_url:
+                    import colab_client
+
+                    dest = colab_client.offload_upsample(
+                        p,
+                        target_out,
+                        colab_url,
+                        colab_tok,
+                        sample_rate=args.rate,
+                        overwrite=args.overwrite,
+                        clean=eff_clean,
+                        normalize=eff_norm,
+                        info_out=notes,
+                        output_format=eff_fmt,
+                        skip_existing=args.resume,
+                        ai_shifts=args.ai_shifts,
+                        reference=args.reference,
+                        package_rar=args.package_rar,
+                        target_lufs=eff_lufs,
+                        trim_silence=args.trim_silence,
+                        run_qa=args.qa,
+                        auto_fade=eff_fade,
+                        fix_tags=eff_fix_tags,
+                        auto_stereo_fix=args.auto_stereo_fix,
+                        auto_mood_tag=args.auto_mood_tag,
+                        podcast_polish=eff_pod,
+                        auto_dehum=eff_dehum,
+                        auto_declip=eff_declip,
+                        auto_monobass=eff_mono,
+                        analog_warmth=eff_warmth,
+                        ultra_smooth=bool(args.ultra_smooth),
+                        auto_bpm_key=eff_bpm,
+                    )
+                else:
+                    dest = upsample_with_smart_retry(
+                        p,
+                        target_out,
+                        args.rate,
+                        args.overwrite,
+                        eff_clean,
+                        eff_norm,
+                        notes,
+                        eff_fmt,
+                        smart_retry=args.smart_retry,
+                        skip_existing=args.resume,
+                        export_stems=args.export_stems,
+                        ai_shifts=args.ai_shifts,
+                        reference=args.reference,
+                        package_rar=args.package_rar,
+                        target_lufs=eff_lufs,
+                        trim_silence=args.trim_silence,
+                        run_qa=args.qa,
+                        smart_organize=args.smart_organize,
+                        auto_cover=args.auto_cover,
+                        auto_bpm_key=eff_bpm,
+                        companion_format=args.companion_format,
+                        auto_lyrics=args.auto_lyrics,
+                        name_template=args.name_template,
+                        auto_quarantine=args.auto_quarantine,
+                        auto_fade=eff_fade,
+                        fix_tags=eff_fix_tags,
+                        auto_stereo_fix=args.auto_stereo_fix,
+                        auto_mood_tag=args.auto_mood_tag,
+                        podcast_polish=eff_pod,
+                        auto_dehum=eff_dehum,
+                        auto_declip=eff_declip,
+                        auto_monobass=eff_mono,
+                        analog_warmth=eff_warmth,
+                        ultra_smooth=bool(args.ultra_smooth),
+                    )
                 if dest is not None and rule_tag and notes:
                     notes[0] = f"{rule_tag}, {notes[0]}"
                 return dest, notes
@@ -875,6 +931,11 @@ def main() -> int:
 
     summary = f"Hoàn tất: {ok} thành công, {skip} bỏ qua, {err} lỗi."
     print(summary)
+    if colab_url and ok > 0 and args.colab_auto_shutdown:
+        import colab_client
+
+        if colab_client.request_shutdown(colab_url, colab_tok, delay_sec=1.5, reason="batch_complete"):
+            print("Colab GPU: Đã gửi lệnh tự tắt máy ảo tiết kiệm hạn mức.")
     if args.output_dir is not None:
         rpt_dir = args.output_dir.expanduser().resolve()
         if args.report or len(entries) >= 2:
