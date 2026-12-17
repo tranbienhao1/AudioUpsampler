@@ -615,10 +615,108 @@ def run_novasr(
     prev_tail: Any = None
     done_chunks = 0
     total_in_actual = 0
+    using_cuda = "CUDAExecutionProvider" in (sess.get_providers() or [])
+    cuda_batch = max(1, int(os.environ.get("AUDIO_CUDA_NOVASR_BATCH", "8")))
+
+    def _get_cpu_sess() -> Any:
+        nonlocal cpu_sess
+        if cpu_sess is None:
+            opts = ort.SessionOptions()
+            opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            opts.intra_op_num_threads = _CPU_THREADS
+            opts.inter_op_num_threads = 1
+            cpu_sess = ort.InferenceSession(
+                str(NOVASR_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
+            )
+        return cpu_sess
+
+    def _commit_stereo(pred_lr: Any, is_last: bool) -> None:
+        nonlocal prev_tail, done_chunks
+        if prev_tail is None:
+            if is_last or len(pred_lr) <= overlap_out:
+                to_write = pred_lr
+            else:
+                to_write = pred_lr[:-overlap_out]
+                prev_tail = pred_lr[-overlap_out:].copy()
+        else:
+            ov = min(overlap_out, len(pred_lr), len(prev_tail))
+            blended = prev_tail[:ov] * fade_out[:ov] + pred_lr[:ov] * fade_in[:ov]
+            rest = pred_lr[ov:]
+            if is_last or len(rest) <= overlap_out:
+                to_write = np.concatenate([blended, rest], axis=0) if len(rest) else blended
+                prev_tail = None
+            else:
+                to_write = np.concatenate([blended, rest[:-overlap_out]], axis=0)
+                prev_tail = rest[-overlap_out:].copy()
+
+        to_write = (to_write * inv_scale).astype(np.float32, copy=False)
+        writer.write(to_write)
+        done_chunks += 1
+        if progress_cb:
+            pct = min(99.9, (done_chunks / max(done_chunks, total_chunks_est)) * 100.0)
+            progress_cb(pct, "NovaSR")
+
     with (
         StreamingPcmReader(source, sample_rate=16000, channels=ch) as reader,
         _StreamingWavWriter(dest_wav, 48000, ch, est_total_in * _RATIO) as writer,
     ):
+        def _infer_seg(active_sess: Any, is_gpu: bool, seg: Any, pad: int, target_seg_out: int) -> Any:
+            if ch == 2:
+                try:
+                    buf = np.pad(seg, ((0, pad), (0, 0)))
+                    batch_in = np.ascontiguousarray(buf.T[:, np.newaxis, :], dtype=np.float32)
+                    lock = _DML_LOCK if is_gpu else None
+                    pr = run_with_iobinding_safe(active_sess, {in_name: batch_in}, [out_name], lock=lock)[0][:, 0, :target_seg_out]
+                    return np.ascontiguousarray(pr.T, dtype=np.float32)
+                except Exception:
+                    pass
+            cols = []
+            lock = _DML_LOCK if is_gpu else None
+            for c in range(ch):
+                buf = np.pad(seg[:, c], (0, pad))
+                pr = run_with_iobinding_safe(active_sess, {in_name: buf.reshape(1, 1, -1)}, [out_name], lock=lock)[0].reshape(-1)
+                cols.append(pr[:target_seg_out])
+            return np.stack(cols, axis=1).astype(np.float32, copy=False)
+
+        def _run_cuda_batch(items: list[tuple[Any, int, int, bool]]) -> None:
+            nonlocal cuda_batch
+            if not items:
+                return
+            if len(items) == 1:
+                seg_0, pad_0, tout_0, is_last_0 = items[0]
+                if cpu_sess is None:
+                    pred_lr = _infer_seg(sess, True, seg_0, pad_0, tout_0)
+                    if not (bool(np.all(np.isfinite(pred_lr))) and (float(np.max(np.abs(pred_lr))) >= 1e-6 or float(np.max(np.abs(seg_0))) < 1e-4)):
+                        pred_lr = _infer_seg(_get_cpu_sess(), False, seg_0, pad_0, tout_0)
+                else:
+                    pred_lr = _infer_seg(cpu_sess, False, seg_0, pad_0, tout_0)
+                _commit_stereo(pred_lr, is_last_0)
+                return
+
+            if cpu_sess is not None:
+                for seg_i, pad_i, tout_i, is_last_i in items:
+                    _commit_stereo(_infer_seg(cpu_sess, False, seg_i, pad_i, tout_i), is_last_i)
+                return
+
+            try:
+                batch_in = np.concatenate(
+                    [np.ascontiguousarray(np.pad(seg_i, ((0, pad_i), (0, 0))).T[:, np.newaxis, :], dtype=np.float32) for seg_i, pad_i, _, _ in items],
+                    axis=0,
+                )
+                with _DML_LOCK:
+                    raw_out = sess.run([out_name], {in_name: batch_in})[0]
+                for idx_i, (seg_i, _, tout_i, is_last_i) in enumerate(items):
+                    pred_lr = np.ascontiguousarray(raw_out[idx_i * 2 : (idx_i + 1) * 2, 0, :tout_i].T, dtype=np.float32)
+                    if not (bool(np.all(np.isfinite(pred_lr))) and (float(np.max(np.abs(pred_lr))) >= 1e-6 or float(np.max(np.abs(seg_i))) < 1e-4)):
+                        pred_lr = _infer_seg(_get_cpu_sess(), False, seg_i, items[idx_i][1], tout_i)
+                    _commit_stereo(pred_lr, is_last_i)
+            except Exception:
+                mid = len(items) // 2
+                cuda_batch = max(1, mid)
+                _run_cuda_batch(items[:mid])
+                _run_cuda_batch(items[mid:])
+
+        cuda_pending: list[tuple[Any, int, int, bool]] = []
         for _start_pos, seg_raw, is_last in reader.iter_chunks(_CHUNK_IN, _OVERLAP_IN, cancel_event=cancel_event):
             seg = (seg_raw * scale).astype(np.float32, copy=False)
             orig_len = len(seg)
@@ -626,67 +724,35 @@ def run_novasr(
             pad = max(4, _MIN_PAD_IN - orig_len)
             target_seg_out = orig_len * _RATIO
 
-            def _infer_seg(active_sess: Any, is_gpu: bool) -> Any:
-                if ch == 2:
-                    try:
-                        buf = np.pad(seg, ((0, pad), (0, 0)))
-                        batch_in = np.ascontiguousarray(buf.T[:, np.newaxis, :], dtype=np.float32)
-                        lock = _DML_LOCK if is_gpu else None
-                        pr = run_with_iobinding_safe(active_sess, {in_name: batch_in}, [out_name], lock=lock)[0][:, 0, :target_seg_out]
-                        return np.ascontiguousarray(pr.T, dtype=np.float32)
-                    except Exception:
-                        pass
-                cols = []
-                lock = _DML_LOCK if is_gpu else None
-                for c in range(ch):
-                    buf = np.pad(seg[:, c], (0, pad))
-                    pr = run_with_iobinding_safe(active_sess, {in_name: buf.reshape(1, 1, -1)}, [out_name], lock=lock)[0].reshape(-1)
-                    cols.append(pr[:target_seg_out])
-                return np.stack(cols, axis=1).astype(np.float32, copy=False)
+            if using_cuda and ch == 2 and cuda_batch > 1 and cpu_sess is None and orig_len == _CHUNK_IN and not is_last:
+                cuda_pending.append((seg, pad, target_seg_out, False))
+                if len(cuda_pending) >= cuda_batch:
+                    _run_cuda_batch(cuda_pending)
+                    cuda_pending.clear()
+                continue
+
+            if cuda_pending:
+                _run_cuda_batch(cuda_pending)
+                cuda_pending.clear()
 
             if cpu_sess is None:
-                pred_lr = _infer_seg(sess, True)
+                pred_lr = _infer_seg(sess, True, seg, pad, target_seg_out)
                 seg_peak = float(np.max(np.abs(seg)))
                 ok = bool(np.all(np.isfinite(pred_lr))) and (
                     float(np.max(np.abs(pred_lr))) >= 1e-6 or seg_peak < 1e-4
                 )
                 if not ok:
-                    opts = ort.SessionOptions()
-                    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                    opts.intra_op_num_threads = _CPU_THREADS
-                    opts.inter_op_num_threads = 1
-                    cpu_sess = ort.InferenceSession(
-                        str(NOVASR_MODEL_PATH), sess_options=opts, providers=["CPUExecutionProvider"]
-                    )
-                    pred_lr = _infer_seg(cpu_sess, False)
+                    pred_lr = _infer_seg(_get_cpu_sess(), False, seg, pad, target_seg_out)
             else:
-                pred_lr = _infer_seg(cpu_sess, False)
+                pred_lr = _infer_seg(cpu_sess, False, seg, pad, target_seg_out)
 
-            if prev_tail is None:
-                if is_last or len(pred_lr) <= overlap_out:
-                    to_write = pred_lr
-                else:
-                    to_write = pred_lr[:-overlap_out]
-                    prev_tail = pred_lr[-overlap_out:].copy()
-            else:
-                ov = min(overlap_out, len(pred_lr), len(prev_tail))
-                blended = prev_tail[:ov] * fade_out[:ov] + pred_lr[:ov] * fade_in[:ov]
-                rest = pred_lr[ov:]
-                if is_last or len(rest) <= overlap_out:
-                    to_write = np.concatenate([blended, rest], axis=0) if len(rest) else blended
-                    prev_tail = None
-                else:
-                    to_write = np.concatenate([blended, rest[:-overlap_out]], axis=0)
-                    prev_tail = rest[-overlap_out:].copy()
-
-            to_write = (to_write * inv_scale).astype(np.float32, copy=False)
-            writer.write(to_write)
-            done_chunks += 1
-            if progress_cb:
-                pct = min(99.9, (done_chunks / max(done_chunks, total_chunks_est)) * 100.0)
-                progress_cb(pct, "NovaSR")
+            _commit_stereo(pred_lr, is_last)
             if is_last:
                 break
+
+        if cuda_pending:
+            _run_cuda_batch(cuda_pending)
+            cuda_pending.clear()
 
         return writer.finalize(max(1024, total_in_actual * _RATIO * ch * 2), "NovaSR")
 

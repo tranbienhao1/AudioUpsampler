@@ -54,28 +54,46 @@ def analyze_stereo_health(
             "issues": [],
         }
 
-    vals = struct.unpack(f"<{n_pairs * 2}f", raw[: n_pairs * 8])
-    left = vals[0::2]
-    right = vals[1::2]
+    try:
+        import numpy as np
 
-    dc_l = sum(left) / float(n_pairs)
-    dc_r = sum(right) / float(n_pairs)
-
-    sum_l2 = 0.0
-    sum_r2 = 0.0
-    sum_lr = 0.0
-    sum_mid2 = 0.0
-    sum_side2 = 0.0
-    for l_s, r_s in zip(left, right):
-        lc = l_s - dc_l
-        rc = r_s - dc_r
-        sum_l2 += lc * lc
-        sum_r2 += rc * rc
-        sum_lr += lc * rc
+        arr = np.frombuffer(raw[: n_pairs * 8], dtype="<f4").reshape(n_pairs, 2)
+        left = arr[:, 0].astype(np.float64, copy=False)
+        right = arr[:, 1].astype(np.float64, copy=False)
+        dc_l = float(np.mean(left))
+        dc_r = float(np.mean(right))
+        lc = left - dc_l
+        rc = right - dc_r
+        sum_l2 = float(np.dot(lc, lc))
+        sum_r2 = float(np.dot(rc, rc))
+        sum_lr = float(np.dot(lc, rc))
         m_s = lc + rc
         s_s = lc - rc
-        sum_mid2 += m_s * m_s
-        sum_side2 += s_s * s_s
+        sum_mid2 = float(np.dot(m_s, m_s))
+        sum_side2 = float(np.dot(s_s, s_s))
+    except ImportError:
+        vals = struct.unpack(f"<{n_pairs * 2}f", raw[: n_pairs * 8])
+        left_p = vals[0::2]
+        right_p = vals[1::2]
+
+        dc_l = sum(left_p) / float(n_pairs)
+        dc_r = sum(right_p) / float(n_pairs)
+
+        sum_l2 = 0.0
+        sum_r2 = 0.0
+        sum_lr = 0.0
+        sum_mid2 = 0.0
+        sum_side2 = 0.0
+        for l_s, r_s in zip(left_p, right_p):
+            lc_p = l_s - dc_l
+            rc_p = r_s - dc_r
+            sum_l2 += lc_p * lc_p
+            sum_r2 += rc_p * rc_p
+            sum_lr += lc_p * rc_p
+            m_s_p = lc_p + rc_p
+            s_s_p = lc_p - rc_p
+            sum_mid2 += m_s_p * m_s_p
+            sum_side2 += s_s_p * s_s_p
 
     rms_l = math.sqrt(sum_l2 / float(n_pairs))
     rms_r = math.sqrt(sum_r2 / float(n_pairs))

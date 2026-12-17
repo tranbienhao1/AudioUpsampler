@@ -221,15 +221,10 @@ def main() -> int:
         action="store_true",
         help="Bật chế độ siêu mượt: lọc đa tầng không bơm nền, resampling độ chính xác cực đại (128-tap/33-bit) và limiter mềm",
     )
-    parser.add_argument("--colab-url", default="", help="URL máy chủ Colab GPU (hoặc dạng URL|TOKEN) để chạy AI trên Colab thay vì máy cục bộ")
-    parser.add_argument("--colab-token", default="", help="Token xác thực Bearer cho Colab GPU Server")
-    parser.add_argument("--colab-sync-file", default="", help="Đường dẫn file server_url.json trên Google Drive để tự lấy link Colab")
-    parser.add_argument(
-        "--colab-auto-shutdown",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Tự tắt máy ảo Colab ngay khi xử lý & tải xong file về máy (mặc định: bật)",
-    )
+    parser.add_argument("--modal-url", default="", help="URL endpoint cố định của Modal Serverless GPU (sau khi chạy modal deploy)")
+    parser.add_argument("--modal-api-key", default="", help="API Key xác thực (header X-API-Key) cho Modal Serverless GPU")
+    parser.add_argument("--use-modal", action="store_true", help="Dùng cấu hình Modal Endpoint URL & API Key đã lưu trong upsample_settings.json")
+    parser.add_argument("--modal-timeout", type=float, default=660.0, help="Timeout chờ Modal GPU khởi động & xử lý (giây, mặc định: 660)")
     parser.add_argument("--album-seq", type=Path, help="Kiểm tra số thứ tự track trong thư mục album (thiếu/trùng số) rồi thoát")
     parser.add_argument("--export-gallery", type=Path, help="Xuất trang nghe nhạc HTML5 chế độ tối (gallery.html) cho thư mục chỉ định rồi thoát")
     parser.add_argument("--export-catalog", type=Path, help="Xuất danh mục kho nhạc (catalog.csv, CATALOG.md, catalog.json) rồi thoát")
@@ -719,18 +714,19 @@ def main() -> int:
             print(harm_msg)
 
         active_rules = smart_rules.load_rules(args.rules_file) if args.auto_rules else None
-        colab_url, colab_tok = ("", "")
-        if args.colab_url or args.colab_sync_file:
-            import colab_client
+        modal_url, modal_key, modal_timeout = ("", "", max(600.0, float(args.modal_timeout)))
+        if args.modal_url or args.use_modal:
+            import modal_client
 
-            colab_url, colab_tok = colab_client.resolve_colab_endpoint(
-                args.colab_url, args.colab_token, args.colab_sync_file
-            )
-            if colab_url:
-                print(f"Colab GPU Offload: {colab_url}")
+            saved_modal = modal_client.load_saved_modal_config()
+            modal_url = modal_client.normalize_endpoint_url(args.modal_url or str(saved_modal.get("modal_url") or ""))
+            modal_key = (args.modal_api_key or str(saved_modal.get("modal_api_key") or "")).strip()
+            modal_timeout = max(600.0, float(args.modal_timeout or saved_modal.get("modal_timeout") or 660.0))
+            if modal_url:
+                print(f"Modal Serverless GPU Offload: {modal_url} (timeout={modal_timeout:.0f}s)")
         safe_workers = (
             1
-            if colab_url
+            if modal_url
             else smart_throttle.recommend_safe_workers(
                 args.clean,
                 smart_system.get_available_ram_gb(),
@@ -769,14 +765,14 @@ def main() -> int:
                         eff_fix_tags = bool(ov.get("fix_tags", eff_fix_tags))
                         eff_warmth = str(ov.get("analog_warmth", eff_warmth))
                         rule_tag = f"Rule({rname})"
-                if colab_url:
-                    import colab_client
+                if modal_url:
+                    import modal_client
 
-                    dest = colab_client.offload_upsample(
+                    dest = modal_client.offload_upsample(
                         p,
                         target_out,
-                        colab_url,
-                        colab_tok,
+                        modal_url,
+                        modal_key,
                         sample_rate=args.rate,
                         overwrite=args.overwrite,
                         clean=eff_clean,
@@ -801,6 +797,7 @@ def main() -> int:
                         analog_warmth=eff_warmth,
                         ultra_smooth=bool(args.ultra_smooth),
                         auto_bpm_key=eff_bpm,
+                        timeout=modal_timeout,
                     )
                 else:
                     dest = upsample_with_smart_retry(
@@ -931,11 +928,6 @@ def main() -> int:
 
     summary = f"Hoàn tất: {ok} thành công, {skip} bỏ qua, {err} lỗi."
     print(summary)
-    if colab_url and ok > 0 and args.colab_auto_shutdown:
-        import colab_client
-
-        if colab_client.request_shutdown(colab_url, colab_tok, delay_sec=1.5, reason="batch_complete"):
-            print("Colab GPU: Đã gửi lệnh tự tắt máy ảo tiết kiệm hạn mức.")
     if args.output_dir is not None:
         rpt_dir = args.output_dir.expanduser().resolve()
         if args.report or len(entries) >= 2:

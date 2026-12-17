@@ -45,22 +45,38 @@ def detect_hard_clipping(
             "needs_declip": False,
         }
 
-    samples = struct.unpack(f"<{n}f", raw[: n * 4])
     thr = float(clip_thresh)
-    clipped_samples = 0
-    clipped_runs = 0
-    run_len = 0
+    try:
+        import numpy as np
 
-    for s in samples:
-        if abs(s) >= thr:
-            clipped_samples += 1
-            run_len += 1
+        arr = np.frombuffer(raw[: n * 4], dtype="<f4")
+        mask = np.abs(arr) >= thr
+        clipped_samples = int(np.count_nonzero(mask))
+        if clipped_samples >= 3:
+            m_int = mask.astype(np.int8)
+            padded = np.concatenate(([0], m_int, [0]))
+            diffs = np.diff(padded)
+            starts = np.flatnonzero(diffs == 1)
+            ends = np.flatnonzero(diffs == -1)
+            clipped_runs = int(np.count_nonzero((ends - starts) >= 3))
         else:
-            if run_len >= 3:
-                clipped_runs += 1
-            run_len = 0
-    if run_len >= 3:
-        clipped_runs += 1
+            clipped_runs = 0
+    except ImportError:
+        samples = struct.unpack(f"<{n}f", raw[: n * 4])
+        clipped_samples = 0
+        clipped_runs = 0
+        run_len = 0
+
+        for s in samples:
+            if abs(s) >= thr:
+                clipped_samples += 1
+                run_len += 1
+            else:
+                if run_len >= 3:
+                    clipped_runs += 1
+                run_len = 0
+        if run_len >= 3:
+            clipped_runs += 1
 
     clip_ratio = clipped_samples / float(n)
     if clipped_runs >= 10 or clip_ratio >= 0.002:

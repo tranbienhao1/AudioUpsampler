@@ -2,7 +2,10 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.8.0)
+## Tính năng chính (v1.9.0)
+
+- **Modal Serverless GPU (`core/modal_server.py`, `core/modal_client.py`, `MODAL_DEPLOY.md`, `v1.9.0`)**: Thay thế hoàn toàn Google Colab bằng Modal Serverless GPU (`L4` mặc định, tối đa `8×L4` song song cho bài `>= 8 phút`, `scaledown_window=2s` tự tắt về 0, timeout `3600s`, xác thực `X-API-Key`, máy local không nạp model AI vào RAM/CPU). Hỗ trợ 2 nút riêng **Bắt đầu Nội bộ** / **Bắt đầu Modal**, tự động dừng container khi bấm **Hủy**, và chạy song song tối đa 4 bài trong hàng đợi Modal.
+- **Tối ưu tốc độ & chi phí Lossless 100% (`v1.9.0`)**: Rút gọn image GPU (gỡ `tensorrt-cu12`, nạp thẳng model CUDA FP16 Tensor Core cache sẵn tại `/vol/models_fp16`), truyền tổng thời lượng gốc `routing_duration_sec` để DJ set dài (`> 15 phút`) định tuyến đúng sang `NovaSR` thay vì chạy chuỗi bài ngắn, đẩy 1 bản gốc `in_full` để từng worker `L4` tự seek/cắt trên NVMe cục bộ, truyền trung gian bằng `flac24` level `0` (lossless 100%), và `order_outputs=False` cập nhật tiến độ ngay khi từng đoạn xong.
 
 - **Kiến trúc mô-đun & Giao diện Sáng/Tối + ABX 10 lượt (`v1.8.0`)**: Tách gọn `upsample.py` thành `core/pipeline.py`, `core/audio_metrics.py`, `core/audio_qa.py`, `core/pcm_stream.py`, `ui/app.py`, `ui/theme.py` kèm bộ test tự động `tests/`. Giao diện hỗ trợ đổi nhanh **Light/Dark** (`DwmSetWindowAttribute`), bảng hàng đợi `Treeview` + **Thử lại mục lỗi**, trình nghe **A/B tức thì không khựng** qua WinMM (`core/ab_player.py`) và **ABX 10 lượt** tính `p-value`.
 - **Auto-QA, ReplayGain Album, Chapter Split & MCP QA (`v1.8.0`)**: Thêm kiểm định đầu ra tự động (`--qa`), tính `REPLAYGAIN_ALBUM_GAIN/PEAK` cho batch FLAC (`--album-replaygain`), tách video YouTube theo chapter (`--split-chapters`), nút **Cập nhật yt-dlp** 1-click, và MCP server `mcp_audio_qa.py` (`audio-upsampler-qa`) để audit/benchmark đầu ra trực tiếp.

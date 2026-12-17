@@ -1090,6 +1090,95 @@ def _compute_apbwe_shaped_hi_chain(
         return _build_novasr_hi_chain(gain_db, xover_hz=xover_hz) if is_novasr else _build_apbwe_hi_chain(gain_db, xover_hz=xover_hz, slope_db_per_khz=sr_slope)
 
 
+@lru_cache(maxsize=4)
+def _ffmpeg_afir_supports_irnorm(ffmpeg_exe: str) -> bool:
+    """Return True if the active FFmpeg build supports afir's irnorm option (>= 5.x)."""
+    try:
+        res = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-h", "filter=afir"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_SUBPROCESS_FLAGS,
+            timeout=5,
+        )
+        return "irnorm" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def _detect_trim_bounds(
+    path: Path,
+    ffmpeg_exe: str,
+    duration_sec: float,
+    threshold_db: float = -55.0,
+    min_dur: float = 0.15,
+) -> tuple[float, float | None]:
+    """Scan only the first 10s and last 10s via silencedetect to avoid full-track areverse RAM buffering."""
+    if duration_sec <= 1.0:
+        return 0.0, None
+    trim_start = 0.0
+    trim_end: float | None = None
+    scan_win = min(10.0, duration_sec * 0.45)
+    try:
+        r1 = subprocess.run(
+            [
+                ffmpeg_exe, "-hide_banner", "-nostdin", "-t", f"{scan_win:.2f}",
+                "-i", str(path), "-af", f"silencedetect=n={threshold_db}dB:d={min_dur}",
+                "-f", "null", "-",
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=_SUBPROCESS_FLAGS, timeout=15,
+        )
+        m_st = re.search(r"silence_start:\s*([0-9.]+)", r1.stderr or "")
+        m_en = re.search(r"silence_end:\s*([0-9.]+)", r1.stderr or "")
+        if m_st and m_en and float(m_st.group(1)) <= 0.08:
+            cand = float(m_en.group(1))
+            if 0.05 < cand < duration_sec - 0.5:
+                trim_start = cand
+    except Exception:
+        pass
+    if duration_sec > 2.0:
+        try:
+            r2 = subprocess.run(
+                [
+                    ffmpeg_exe, "-hide_banner", "-nostdin", "-sseof", f"-{scan_win:.2f}",
+                    "-i", str(path), "-af", f"silencedetect=n={threshold_db}dB:d={min_dur}",
+                    "-f", "null", "-",
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=_SUBPROCESS_FLAGS, timeout=15,
+            )
+            starts = [float(x) for x in re.findall(r"silence_start:\s*([0-9.]+)", r2.stderr or "")]
+            ends = [float(x) for x in re.findall(r"silence_end:\s*([0-9.]+)", r2.stderr or "")]
+            if starts and (not ends or starts[-1] > ends[-1]):
+                abs_end = max(trim_start + 0.5, (duration_sec - scan_win) + starts[-1])
+                if abs_end < duration_sec - 0.05:
+                    trim_end = abs_end
+        except Exception:
+            pass
+    return trim_start, trim_end
+
+
+def _apply_trim_silence(
+    filters: list[str],
+    notes_list: list[str],
+    work_source: Path,
+    ffmpeg_exe: str,
+    duration_sec: float,
+) -> None:
+    t_st, t_en = _detect_trim_bounds(work_source, ffmpeg_exe, duration_sec)
+    if t_st > 0.05 or t_en is not None:
+        parts = []
+        if t_st > 0.05:
+            parts.append(f"start={t_st:.3f}")
+        if t_en is not None:
+            parts.append(f"end={t_en:.3f}")
+        filters.insert(0, f"atrim={':'.join(parts)},asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.012")
+    notes_list.append("trim_silence")
+
+
 def _build_parallel_ir_stage(
     in_lbl: str,
     ir_idx: int,
@@ -1099,10 +1188,12 @@ def _build_parallel_ir_stage(
     out_lbl: str,
 ) -> str:
     """Apply Abbey-Road band-limited parallel convolution reverb preserving 0 dB dry signal."""
+    ff = shutil.which("ffmpeg") or "ffmpeg"
+    irnorm_opt = ":irnorm=-1" if _ffmpeg_afir_supports_irnorm(ff) else ""
     return (
         f"[{in_lbl}]asplit=2[{out_lbl}_dry][{out_lbl}_snd];"
         f"[{out_lbl}_snd]highpass=f={hp_hz}:poles=2,lowpass=f={lp_hz}:poles=2[{out_lbl}_f];"
-        f"[{out_lbl}_f][{ir_idx}:a:0]afir=dry=1:wet=1:gtype=none:irnorm=-1,volume={wet:.4f}[{out_lbl}_rev];"
+        f"[{out_lbl}_f][{ir_idx}:a:0]afir=dry=1:wet=1:gtype=none{irnorm_opt},volume={wet:.4f}[{out_lbl}_rev];"
         f"[{out_lbl}_dry][{out_lbl}_rev]amix=inputs=2:normalize=0:duration=first[{out_lbl}]"
     )
 
@@ -1200,6 +1291,7 @@ def upsample_to_flac(
     auto_monobass: bool = False,
     analog_warmth: str = "",
     ultra_smooth: bool = False,
+    routing_duration_sec: float = 0.0,
 ) -> Path | None:
     """Upsample, restore with AI/adaptive DSP, and/or normalize audio. Returns None if skipped."""
     if cancel_event and cancel_event.is_set():
@@ -1238,6 +1330,7 @@ def upsample_to_flac(
     )
     source_rate = int(info.get("sample_rate", 0) or 0)
     duration_sec = float(info.get("duration", 0.0) or 0.0)
+    eff_route_dur = float(routing_duration_sec) if float(routing_duration_sec or 0.0) > 0.0 else duration_sec
     channels = int(info.get("channels", 2) or 2)
     ext = OUTPUT_FORMATS[output_format]["ext"]
 
@@ -1395,7 +1488,7 @@ def upsample_to_flac(
                     "Thiếu onnxruntime hoặc models/Kim_Vocal_2.onnx để chạy AI Master Toàn Diện."
                 )
             temp_ctx = tempfile.TemporaryDirectory(prefix="master_ai_")
-            if is_low_bitrate_lossy and duration_sec <= 600.0 and ai_apollo.is_available():
+            if is_low_bitrate_lossy and eff_route_dur <= 600.0 and ai_apollo.is_available():
                 apollo_pre = Path(temp_ctx.name) / "apollo_pre_44k.wav"
                 ai_apollo.run_apollo(
                     work_source,
@@ -1437,25 +1530,66 @@ def upsample_to_flac(
                     cancel_event=cancel_event,
                     progress_cb=lambda p, sp: progress_cb(40.0 + p * 0.15, sp) if progress_cb else None,
                 )
-            ai_stem.release_mdx_session()
-            if use_df3_voc:
-                v_stage = ai_df3.run_df3(
-                    v_stage,
-                    Path(temp_ctx.name) / "vocal_df3.wav",
-                    channels=2,
-                    cancel_event=cancel_event,
-                    progress_cb=lambda p, sp: progress_cb(55.0 + p * 0.15, sp) if progress_cb else None,
-                    atten_lim_db=20.0,
-                )
+            if os.environ.get("AUDIO_CUDA_KEEP_MODELS", "").strip().lower() not in ("1", "true", "yes"):
+                ai_stem.release_mdx_session()
+            import ai_ort
+            if use_df3_voc and use_nova and "CUDAExecutionProvider" in ai_ort.get_ort_providers():
+                df3_pct = [0.0]
+                nova_pct = [0.0]
+                prog_lk = threading.Lock()
+
+                def _df3_cb(p: float, sp: str) -> None:
+                    with prog_lk:
+                        df3_pct[0] = float(p)
+                        if progress_cb:
+                            progress_cb(55.0 + df3_pct[0] * 0.15 + nova_pct[0] * 0.10, sp)
+
+                def _nova_cb(p: float, sp: str) -> None:
+                    with prog_lk:
+                        nova_pct[0] = float(p)
+                        if progress_cb:
+                            progress_cb(55.0 + df3_pct[0] * 0.15 + nova_pct[0] * 0.10, sp)
+
+                with ThreadPoolExecutor(max_workers=2) as par_ex:
+                    f_df3 = par_ex.submit(
+                        ai_df3.run_df3,
+                        v_stage,
+                        Path(temp_ctx.name) / "vocal_df3.wav",
+                        channels=2,
+                        cancel_event=cancel_event,
+                        progress_cb=_df3_cb,
+                        atten_lim_db=20.0,
+                    )
+                    f_nova = par_ex.submit(
+                        ai_sr.run_novasr,
+                        work_source,
+                        Path(temp_ctx.name) / "air_48k.wav",
+                        channels=2,
+                        cancel_event=cancel_event,
+                        progress_cb=_nova_cb,
+                    )
+                    v_stage = f_df3.result()
+                    stem_air_wav = f_nova.result()
                 stem_df3_used = True
-            if use_nova:
-                stem_air_wav = ai_sr.run_novasr(
-                    work_source,
-                    Path(temp_ctx.name) / "air_48k.wav",
-                    channels=2,
-                    cancel_event=cancel_event,
-                    progress_cb=lambda p, sp: progress_cb(70.0 + p * 0.10, sp) if progress_cb else None,
-                )
+            else:
+                if use_df3_voc:
+                    v_stage = ai_df3.run_df3(
+                        v_stage,
+                        Path(temp_ctx.name) / "vocal_df3.wav",
+                        channels=2,
+                        cancel_event=cancel_event,
+                        progress_cb=lambda p, sp: progress_cb(55.0 + p * 0.15, sp) if progress_cb else None,
+                        atten_lim_db=20.0,
+                    )
+                    stem_df3_used = True
+                if use_nova:
+                    stem_air_wav = ai_sr.run_novasr(
+                        work_source,
+                        Path(temp_ctx.name) / "air_48k.wav",
+                        channels=2,
+                        cancel_event=cancel_event,
+                        progress_cb=lambda p, sp: progress_cb(70.0 + p * 0.10, sp) if progress_cb else None,
+                    )
 
             stem_paths = (v_stage, i_out)
             use_mono_bass = channels == 2
@@ -1691,7 +1825,7 @@ def upsample_to_flac(
             )
             sr_tag = ""
             if 0 < source_rate <= 22050 or hf_cut:
-                if duration_sec <= 900.0 and ai_sr.is_apbwe_available():
+                if eff_route_dur <= 900.0 and ai_sr.is_apbwe_available():
                     stem_air_wav = ai_sr.run_apbwe(
                         source,
                         Path(temp_ctx.name) / "apbwe_48k.wav",
@@ -1998,7 +2132,7 @@ def upsample_to_flac(
             import ai_stem
             import auto_router
 
-            auto_plan = auto_router.compute_auto_plan(info, stats, duration_sec, channels)
+            auto_plan = auto_router.compute_auto_plan(info, stats, eff_route_dur, channels)
             notes_list.append(auto_plan["summary_tag"])
 
             if auto_plan["is_studio_clean"]:
@@ -2042,7 +2176,7 @@ def upsample_to_flac(
                 musical_cfg = ai_musical.compute_musical_profile(
                     stats,
                     channels=channels,
-                    duration_sec=duration_sec,
+                    duration_sec=eff_route_dur,
                     has_stem_ai=ai_stem.is_available(),
                     auto_plan=auto_plan,
                 )
@@ -2052,7 +2186,7 @@ def upsample_to_flac(
                     and not stats.get("is_speech_tag")
                     and not stats.get("is_classical_tag")
                     and (0 < source_rate <= 22050 or hf_cutoff)
-                    and duration_sec <= 900.0
+                    and eff_route_dur <= 900.0
                     and ai_sr.is_apbwe_available()
                 )
                 apbwe_gpu_ready: threading.Event | None = None
@@ -2149,7 +2283,7 @@ def upsample_to_flac(
                         if apbwe_gpu_ready is not None:
                             apbwe_gpu_ready.set()
 
-                if stats.get("is_noisy_speech") and duration_sec <= 600.0:
+                if stats.get("is_noisy_speech") and eff_route_dur <= 600.0:
                     import ai_df3
 
                     if ai_df3.is_available():
@@ -2192,7 +2326,7 @@ def upsample_to_flac(
                         auto_neural_used = auto_neural_full
                         sr_use_fir_crossover = not auto_neural_full
                         notes_list.append("APBWE(low-rate)" if auto_neural_full else "APBWE(auto 15k+)")
-                    elif (0 < source_rate <= 22050 or (hf_cutoff and not stats.get("is_classical_tag"))) and duration_sec <= 21600.0 and ai_sr.is_novasr_available():
+                    elif (0 < source_rate <= 22050 or (hf_cutoff and not stats.get("is_classical_tag"))) and eff_route_dur <= 21600.0 and ai_sr.is_novasr_available():
                         if temp_ctx is None:
                             temp_ctx = tempfile.TemporaryDirectory(prefix="autonova_")
                         sr_wav_path = Path(temp_ctx.name) / "nova_48k.wav"
@@ -2208,8 +2342,8 @@ def upsample_to_flac(
                         sr_use_fir_crossover = not auto_neural_full
                         notes_list.append("NovaSR(low-rate)" if auto_neural_full else "NovaSR(auto 15k+)")
                     else:
-                        auto_use_sr = (0 < source_rate <= 22050 and duration_sec <= 600.0) or (
-                            hf_cutoff and not stats.get("is_classical_tag") and duration_sec <= 600.0
+                        auto_use_sr = (0 < source_rate <= 22050 and eff_route_dur <= 600.0) or (
+                            hf_cutoff and not stats.get("is_classical_tag") and eff_route_dur <= 600.0
                         )
                         if auto_use_sr and ai_sr.is_available():
                             if temp_ctx is None:
@@ -2370,7 +2504,7 @@ def upsample_to_flac(
             if eff_lufs == 0.0:
                 import auto_router
 
-                eff_lufs, lufs_tag = auto_router.resolve_smart_lufs(stats, auto_plan, duration_sec)
+                eff_lufs, lufs_tag = auto_router.resolve_smart_lufs(stats, auto_plan, eff_route_dur)
                 notes_list.append(lufs_tag)
             norm_flt, norm_lim, norm_note = _build_linear_normalize_filter(
                 stats, source=source, ffmpeg=ffmpeg, target_lufs=eff_lufs
@@ -2385,15 +2519,7 @@ def upsample_to_flac(
                 notes_list.append(norm_note)
 
         if trim_silence and duration_sec <= 900.0:
-            filters.insert(
-                0,
-                "silenceremove=start_periods=1:start_duration=0.15:start_threshold=-55dB,"
-                "areverse,"
-                "silenceremove=start_periods=1:start_duration=0.15:start_threshold=-55dB,"
-                "areverse,"
-                "afade=t=in:st=0:d=0.012",
-            )
-            notes_list.append("trim_silence")
+            _apply_trim_silence(filters, notes_list, work_source, ffmpeg, duration_sec)
 
         if ultra_smooth and clean in {"ai", "deep", "hiss", "voice", "vinyl", "restore_pro"}:
             filters.append("anlmdn=s=0.00005:p=0.002:r=0.006")
@@ -2476,100 +2602,122 @@ def upsample_to_flac(
                 else:
                     info_out.append("AutoFade")
 
-        if auto_stereo_fix and channels == 2:
-            try:
+        warm_mode = (analog_warmth or "").strip().lower()
+        need_st = auto_stereo_fix and channels == 2
+        need_dc = bool(auto_declip)
+        need_hm = bool(auto_dehum)
+        need_mb = auto_monobass and channels == 2
+        need_wm = warm_mode in ("subtle", "warm", "tape")
+
+        if any((need_st, need_dc, need_hm, need_mb, need_wm)):
+            def _chk_st() -> tuple[list[str], str]:
                 import smart_stereo
+                st_h = smart_stereo.analyze_stereo_health(work_source, ffmpeg=ffmpeg)
+                flts = smart_stereo.build_stereo_fix_filters(st_h)
+                lbl = f"StereoFix({'+'.join(st_h.get('issues') or [])})" if flts else ""
+                return flts, lbl
 
-                st_health = smart_stereo.analyze_stereo_health(work_source, ffmpeg=ffmpeg)
-                st_flts = smart_stereo.build_stereo_fix_filters(st_health)
-                if st_flts:
-                    filters.extend(st_flts)
-                    if info_out is not None:
-                        st_lbl = f"StereoFix({'+'.join(st_health.get('issues') or [])})"
-                        if info_out:
-                            info_out[0] = f"{info_out[0]}, {st_lbl}"
-                        else:
-                            info_out.append(st_lbl)
-            except Exception:
-                pass
-        if auto_declip:
-            try:
+            def _chk_dc() -> tuple[list[str], str]:
                 import smart_declip
+                dc_i = smart_declip.detect_hard_clipping(work_source, ffmpeg=ffmpeg)
+                flts = smart_declip.build_declip_filters(dc_i)
+                lbl = f"DeClip({dc_i['severity']})" if flts else ""
+                return flts, lbl
 
-                dc_info = smart_declip.detect_hard_clipping(work_source, ffmpeg=ffmpeg)
-                dc_flts = smart_declip.build_declip_filters(dc_info)
-                if dc_flts:
-                    filters = dc_flts + filters
-                    if info_out is not None:
-                        dc_lbl = f"DeClip({dc_info['severity']})"
-                        if info_out:
-                            info_out[0] = f"{info_out[0]}, {dc_lbl}"
-                        else:
-                            info_out.append(dc_lbl)
-            except Exception:
-                pass
-        if auto_dehum:
-            try:
+            def _chk_hm() -> tuple[list[str], str]:
                 import smart_hum
+                hm_i = smart_hum.detect_mains_hum(work_source, ffmpeg=ffmpeg)
+                flts = smart_hum.build_hum_notch_filters(hm_i)
+                lbl = f"DeHum({hm_i['hum_hz']}Hz)" if flts else ""
+                return flts, lbl
 
-                hum_info = smart_hum.detect_mains_hum(work_source, ffmpeg=ffmpeg)
-                hum_flts = smart_hum.build_hum_notch_filters(hum_info)
-                if hum_flts:
-                    filters.extend(hum_flts)
-                    if info_out is not None:
-                        h_lbl = f"DeHum({hum_info['hum_hz']}Hz)"
-                        if info_out:
-                            info_out[0] = f"{info_out[0]}, {h_lbl}"
-                        else:
-                            info_out.append(h_lbl)
-            except Exception:
-                pass
-        if podcast_polish:
+            def _chk_mb() -> tuple[list[str], str]:
+                import smart_monobass
+                mb_i = smart_monobass.analyze_bass_mono_compat(work_source, ffmpeg=ffmpeg)
+                flts = smart_monobass.build_linear_mono_guard_filter(mb_i)
+                lbl = f"MonoBassGuard({mb_i['verdict']})" if flts else ""
+                return flts, lbl
+
+            def _chk_wm() -> tuple[list[str], str]:
+                import smart_warmth
+                w_i = smart_warmth.detect_digital_harshness(work_source, ffmpeg=ffmpeg)
+                flts = smart_warmth.build_warmth_filters(
+                    strength=warm_mode,
+                    harsh_cut_db=float(w_i.get("suggested_cut_db") or 0.0),
+                )
+                lbl = f"Warmth({warm_mode})" if flts else ""
+                return flts, lbl
+
+            def _add_note(lbl: str) -> None:
+                if info_out is not None and lbl:
+                    if info_out:
+                        info_out[0] = f"{info_out[0]}, {lbl}"
+                    else:
+                        info_out.append(lbl)
+
+            with ThreadPoolExecutor(max_workers=5) as pre_ex:
+                f_st = pre_ex.submit(_chk_st) if need_st else None
+                f_dc = pre_ex.submit(_chk_dc) if need_dc else None
+                f_hm = pre_ex.submit(_chk_hm) if need_hm else None
+                f_mb = pre_ex.submit(_chk_mb) if need_mb else None
+                f_wm = pre_ex.submit(_chk_wm) if need_wm else None
+
+            if f_st is not None:
+                try:
+                    flts, lbl = f_st.result()
+                    if flts:
+                        filters.extend(flts)
+                        _add_note(lbl)
+                except Exception:
+                    pass
+            if f_dc is not None:
+                try:
+                    flts, lbl = f_dc.result()
+                    if flts:
+                        filters = flts + filters
+                        _add_note(lbl)
+                except Exception:
+                    pass
+            if f_hm is not None:
+                try:
+                    flts, lbl = f_hm.result()
+                    if flts:
+                        filters.extend(flts)
+                        _add_note(lbl)
+                except Exception:
+                    pass
+            if podcast_polish:
+                try:
+                    import smart_podcast
+                    filters.extend(smart_podcast.build_podcast_polish_filters())
+                    _add_note("PodcastPolish")
+                except Exception:
+                    pass
+            if f_mb is not None:
+                try:
+                    flts, lbl = f_mb.result()
+                    if flts:
+                        filters.extend(flts)
+                        _add_note(lbl)
+                except Exception:
+                    pass
+            if f_wm is not None:
+                try:
+                    flts, lbl = f_wm.result()
+                    if flts:
+                        filters.extend(flts)
+                        _add_note(lbl)
+                except Exception:
+                    pass
+        elif podcast_polish:
             try:
                 import smart_podcast
-
                 filters.extend(smart_podcast.build_podcast_polish_filters())
                 if info_out is not None:
                     if info_out:
                         info_out[0] = f"{info_out[0]}, PodcastPolish"
                     else:
                         info_out.append("PodcastPolish")
-            except Exception:
-                pass
-        if auto_monobass and channels == 2:
-            try:
-                import smart_monobass
-
-                mb_info = smart_monobass.analyze_bass_mono_compat(work_source, ffmpeg=ffmpeg)
-                mb_flts = smart_monobass.build_linear_mono_guard_filter(mb_info)
-                if mb_flts:
-                    filters.extend(mb_flts)
-                    if info_out is not None:
-                        mb_lbl = f"MonoBassGuard({mb_info['verdict']})"
-                        if info_out:
-                            info_out[0] = f"{info_out[0]}, {mb_lbl}"
-                        else:
-                            info_out.append(mb_lbl)
-            except Exception:
-                pass
-        warm_mode = (analog_warmth or "").strip().lower()
-        if warm_mode in ("subtle", "warm", "tape"):
-            try:
-                import smart_warmth
-
-                h_info = smart_warmth.detect_digital_harshness(work_source, ffmpeg=ffmpeg)
-                w_flts = smart_warmth.build_warmth_filters(
-                    strength=warm_mode,
-                    harsh_cut_db=float(h_info.get("suggested_cut_db") or 0.0),
-                )
-                if w_flts:
-                    filters.extend(w_flts)
-                    if info_out is not None:
-                        w_lbl = f"Warmth({warm_mode})"
-                        if info_out:
-                            info_out[0] = f"{info_out[0]}, {w_lbl}"
-                        else:
-                            info_out.append(w_lbl)
             except Exception:
                 pass
 
@@ -3205,10 +3353,11 @@ def upsample_to_flac(
         elif sr_wav_path is not None or auto_musical_stem or demucs_musical:
             cmd += ["-ar", "48000"]
 
+        flac_lvl = str(max(0, min(8, int(os.environ.get("AUDIO_FLAC_COMPRESSION_LEVEL", "1") or "1"))))
         if output_format == "flac16":
-            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s16"]
+            cmd += ["-c:a", "flac", "-compression_level", flac_lvl, "-sample_fmt", "s16"]
         elif output_format == "flac24":
-            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+            cmd += ["-c:a", "flac", "-compression_level", flac_lvl, "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif output_format == "alac":
             cmd += ["-c:a", "alac"]
         elif output_format == "wav24":
@@ -3327,25 +3476,44 @@ def upsample_to_flac(
                     target_rate,
                     overwrite=overwrite,
                 )
-        if clean != "off" and info_out is not None:
-            try:
-                import ai_quality
-
-                if ai_quality.is_available():
-                    q = ai_quality.score_audio(dest, max_windows=2)
-                    if q:
-                        q_str = f"MOS={q['ovr']:.2f}(S{q['sig']:.1f}/B{q['bak']:.1f})"
-                        if info_out:
-                            info_out[0] = f"{info_out[0]}, {q_str}"
-                        else:
-                            info_out.append(q_str)
-            except Exception:
-                pass
-        if run_qa and info_out is not None:
+        mos_fut = None
+        qa_fut = None
+        if info_out is not None and (clean != "off" or run_qa):
+            with ThreadPoolExecutor(max_workers=2) as qa_ex:
+                if clean != "off":
+                    def _run_mos() -> Any:
+                        import ai_quality
+                        if ai_quality.is_available():
+                            return ai_quality.score_audio(dest, max_windows=2)
+                        return None
+                    mos_fut = qa_ex.submit(_run_mos)
+                if run_qa:
+                    def _run_audit() -> Any:
+                        import audio_qa
+                        return audio_qa.audit_upsample_pair(
+                            source,
+                            dest,
+                            before_stats=stats,
+                            skip_after_flac_verify=(dest.suffix.lower() == ".flac" and dest.stat().st_size <= 250 * 1024 * 1024),
+                            skip_after_dnsmos=(mos_fut is not None),
+                        )
+                    qa_fut = qa_ex.submit(_run_audit)
+                if mos_fut is not None:
+                    try:
+                        q = mos_fut.result()
+                        if q:
+                            q_str = f"MOS={q['ovr']:.2f}(S{q['sig']:.1f}/B{q['bak']:.1f})"
+                            if info_out:
+                                info_out[0] = f"{info_out[0]}, {q_str}"
+                            else:
+                                info_out.append(q_str)
+                    except Exception:
+                        pass
+        if qa_fut is not None and info_out is not None:
             try:
                 import audio_qa
 
-                pair = audio_qa.audit_upsample_pair(source, dest)
+                pair = qa_fut.result()
                 need_peak_heal = pair["after"]["clipped_samples"] > 0 or pair["after"]["true_peak_db"] > -0.8
                 phase_after = float(pair["after"].get("phase_corr", 1.0))
                 need_phase_heal = channels == 2 and phase_after < 0.15
@@ -3608,10 +3776,11 @@ def _export_stem_files(
         cmd = [ffmpeg, "-hide_banner", "-nostdin", "-y", "-v", "error", "-i", str(wav_path)]
         if target_rate:
             cmd += ["-ar", str(target_rate)]
+        flac_lvl = str(max(0, min(8, int(os.environ.get("AUDIO_FLAC_COMPRESSION_LEVEL", "1") or "1"))))
         if output_format == "flac16":
-            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s16"]
+            cmd += ["-c:a", "flac", "-compression_level", flac_lvl, "-sample_fmt", "s16"]
         elif output_format == "flac24":
-            cmd += ["-c:a", "flac", "-compression_level", "1", "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
+            cmd += ["-c:a", "flac", "-compression_level", flac_lvl, "-sample_fmt", "s32", "-bits_per_raw_sample", "24"]
         elif output_format == "alac":
             cmd += ["-c:a", "alac"]
         elif output_format == "wav24":

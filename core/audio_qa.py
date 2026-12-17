@@ -21,7 +21,13 @@ from audio_metrics import (
 )
 
 
-def audit_audio_file(path: Path) -> dict[str, Any]:
+def audit_audio_file(
+    path: Path,
+    *,
+    precomputed_stats: dict[str, Any] | None = None,
+    skip_flac_verify: bool = False,
+    skip_dnsmos: bool = False,
+) -> dict[str, Any]:
     """Audit a single audio file for True Peak, clipping, DR14, bit depth, cutoff, FLAC MD5, and DNSMOS."""
     src = Path(path).expanduser().resolve()
     if not src.is_file():
@@ -33,7 +39,7 @@ def audit_audio_file(path: Path) -> dict[str, Any]:
     sr = int(info.get("sample_rate", 0) or 0)
     declared_bits = int(info.get("bits_per_sample", 0) or 0)
 
-    stats = analyze_signal(src, duration=dur, channels=ch)
+    stats = precomputed_stats if precomputed_stats is not None else analyze_signal(src, duration=dur, channels=ch)
     dr14, dr_label = compute_dr14(src, duration=dur)
 
     eff_bits = declared_bits
@@ -41,19 +47,20 @@ def audit_audio_file(path: Path) -> dict[str, Any]:
     if src.suffix.lower() in {".flac", ".wav", ".aiff", ".aif"} and declared_bits >= 24:
         eff_bits, bit_note = detect_effective_bit_depth(src, declared_bits, duration=dur)
 
-    flac_ok: bool | None = None
-    flac_msg = ""
-    if src.suffix.lower() == ".flac":
+    flac_ok: bool | None = True if (skip_flac_verify and src.suffix.lower() == ".flac") else None
+    flac_msg = "FLAC decode OK" if flac_ok else ""
+    if src.suffix.lower() == ".flac" and not skip_flac_verify:
         flac_ok, flac_msg = verify_flac_integrity(src)
 
     dnsmos: dict[str, float] | None = None
-    try:
-        import ai_quality
+    if not skip_dnsmos:
+        try:
+            import ai_quality
 
-        if ai_quality.is_available():
-            dnsmos = ai_quality.score_audio(src, max_windows=2)
-    except Exception:
-        dnsmos = None
+            if ai_quality.is_available():
+                dnsmos = ai_quality.score_audio(src, max_windows=2)
+        except Exception:
+            dnsmos = None
 
     true_peak_db = float(stats.get("true_peak_db", -99.0))
     lufs = float(stats.get("integrated_lufs", -99.0))
@@ -116,10 +123,33 @@ def audit_audio_file(path: Path) -> dict[str, Any]:
     }
 
 
-def audit_upsample_pair(before_path: Path, after_path: Path) -> dict[str, Any]:
-    """Compare source and upsampled audio files with objective QA verdict."""
-    before = audit_audio_file(before_path)
-    after = audit_audio_file(after_path)
+def audit_upsample_pair(
+    before_path: Path,
+    after_path: Path,
+    *,
+    before_stats: dict[str, Any] | None = None,
+    skip_after_flac_verify: bool = False,
+    skip_after_dnsmos: bool = False,
+    skip_before_dnsmos: bool = True,
+) -> dict[str, Any]:
+    """Compare source and upsampled audio files with objective QA verdict in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=2) as qa_ex:
+        f_b = qa_ex.submit(
+            audit_audio_file,
+            before_path,
+            precomputed_stats=before_stats,
+            skip_dnsmos=skip_before_dnsmos,
+        )
+        f_a = qa_ex.submit(
+            audit_audio_file,
+            after_path,
+            skip_flac_verify=skip_after_flac_verify,
+            skip_dnsmos=skip_after_dnsmos,
+        )
+        before = f_b.result()
+        after = f_a.result()
 
     dns_b = (before.get("dnsmos") or {}).get("ovr")
     dns_a = (after.get("dnsmos") or {}).get("ovr")

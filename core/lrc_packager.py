@@ -39,13 +39,13 @@ def sanitize_name(text: str) -> str:
     """Sanitize a string into a safe Windows file/folder name."""
     cleaned = _INVISIBLE_CHARS.sub("", (text or "")).strip()
     cleaned = _INVALID_WIN_CHARS.sub(" ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-\u2013\u2014")
     return cleaned or "Unknown Track"
 
 
 def extract_main_artist(raw_artist: str) -> str:
     """Extract the primary artist name from metadata strings."""
-    s = (raw_artist or "").strip()
+    s = _INVISIBLE_CHARS.sub("", (raw_artist or "")).strip()
     if s.endswith(" - Topic"):
         s = s[:-8].strip()
     s = _PAREN_FEAT_RE.sub("", s).strip()
@@ -57,7 +57,7 @@ def extract_main_artist(raw_artist: str) -> str:
 
 def clean_track_title(raw_title: str) -> str:
     """Strip common YouTube/video suffixes like (Official MV), [Lyrics], | ... from track title."""
-    s = _PIPE_NOISE_RE.sub("", (raw_title or "").strip())
+    s = _PIPE_NOISE_RE.sub("", _INVISIBLE_CHARS.sub("", (raw_title or "")).strip())
     while True:
         nxt = _TITLE_NOISE_RE.sub("", s).strip()
         if nxt == s:
@@ -115,9 +115,10 @@ def extract_track_metadata(audio_path: Path, source_path: Path | None = None) ->
             if dur <= 0.0:
                 dur = src_dur
 
-    raw_title = tags.get("title") or (source_path.stem if source_path is not None else audio_path.stem)
-    raw_artist = tags.get("artist") or tags.get("album_artist") or tags.get("uploader") or ""
-    album = tags.get("album") or ""
+    tag_title = _INVISIBLE_CHARS.sub("", tags.get("title") or "").strip()
+    raw_title = tag_title or (source_path.stem if source_path is not None else audio_path.stem)
+    raw_artist = _INVISIBLE_CHARS.sub("", (tags.get("artist") or tags.get("album_artist") or tags.get("uploader") or "")).strip()
+    album = _INVISIBLE_CHARS.sub("", tags.get("album") or "").strip()
 
     # If video title has "Title - Artist (ft. ...)" or "Artist - Title", split cleanly
     cleaned_title = clean_track_title(raw_title)
@@ -440,6 +441,8 @@ def package_track_to_rar(
     prefetched: tuple[dict[str, Any], str | None, str | None, dict[str, Any] | None] | None = None,
 ) -> tuple[Path, str]:
     """Package upsampled audio + LRCLIB lyrics (.lrc/.txt) + cover.jpg into '<Title> - <Main Artist>.rar'."""
+    if not audio_path.is_file() or audio_path.stat().st_size == 0:
+        raise RuntimeError(f"Tệp âm thanh đầu vào rỗng hoặc không tồn tại: {audio_path.name}")
     if prefetched is not None:
         meta, synced, plain, rec = prefetched
     else:
@@ -519,17 +522,24 @@ def package_track_to_rar(
             else:
                 cover_jpg.unlink(missing_ok=True)
 
+        used_zip = False
         if rar_exe:
             rar_mode = "-m0" if audio_path.suffix.lower() in {".flac", ".m4a", ".opus", ".mp3"} else "-m3"
-            cmd = [rar_exe, "a", "-r", rar_mode, "-idq", "-o+", str(archive_path), pkg_name]
+            cmd = [rar_exe, "a", "-r", rar_mode, "-idq", "-o+", "--", str(archive_path), pkg_name]
             res = subprocess.run(
                 cmd, cwd=str(stage_root), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", creationflags=_SUBPROCESS_FLAGS,
             )
             if res.returncode or not archive_path.is_file() or archive_path.stat().st_size == 0:
-                raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "Rar.exe đóng gói thất bại")
+                archive_path.unlink(missing_ok=True)
+                used_zip = True
         else:
-            with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            used_zip = True
+
+        if used_zip:
+            archive_path = archive_path.with_suffix(".zip")
+            comp_mode = zipfile.ZIP_STORED if audio_path.suffix.lower() in {".flac", ".m4a", ".opus", ".mp3"} else zipfile.ZIP_DEFLATED
+            with zipfile.ZipFile(archive_path, "w", compression=comp_mode, compresslevel=6) as zf:
                 for p in sorted(inner_dir.rglob("*")):
                     if p.is_file():
                         zf.write(p, arcname=str(p.relative_to(stage_root)).replace("\\", "/"))
@@ -540,5 +550,5 @@ def package_track_to_rar(
             sf.unlink(missing_ok=True)
 
     tag_label = "+".join(parts_tag) if parts_tag else "audio"
-    kind_label = "RAR" if rar_exe else "ZIP"
+    kind_label = "ZIP" if used_zip else "RAR"
     return archive_path, f"{kind_label}({tag_label})"

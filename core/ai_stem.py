@@ -34,6 +34,7 @@ _DML_LOCK = threading.Lock()
 _CPU_THREADS = max(4, (os.cpu_count() or 4) - 2)
 _ACTIVE_MDX_PATH: Path | None = None
 _ACTIVE_MDX_SESS: Any = None
+_CUDA_MDX_CACHE: dict[Path, Any] = {}
 
 _HOP = 1024
 _KIM_N_FFT = 7680
@@ -110,23 +111,50 @@ def _release_other_ai_sessions() -> None:
     gc.collect()
 
 
-def release_mdx_session() -> None:
-    """Release any resident MDX DirectML session to free VRAM for other AI models."""
+def release_mdx_session(force: bool = False) -> None:
+    """Release resident MDX sessions (unless AUDIO_CUDA_KEEP_MODELS=1 on CUDA and force=False)."""
     global _ACTIVE_MDX_PATH, _ACTIVE_MDX_SESS
+    keep_cuda = (
+        not force
+        and os.environ.get("AUDIO_CUDA_KEEP_MODELS", "").strip().lower() in ("1", "true", "yes")
+        and "CUDAExecutionProvider" in _get_providers()
+    )
     with _DML_LOCK:
-        if _ACTIVE_MDX_SESS is not None:
+        if not keep_cuda:
+            _CUDA_MDX_CACHE.clear()
+        if _ACTIVE_MDX_SESS is not None and not keep_cuda:
             _ACTIVE_MDX_SESS = None
             _ACTIVE_MDX_PATH = None
             gc.collect()
-        _release_other_ai_sessions()
+        if not keep_cuda:
+            _release_other_ai_sessions()
 
 
 def _get_mdx_session(model_path: Path, missing_msg: str) -> Any:
-    """Keep at most one MDX DirectML session resident in VRAM to avoid Intel iGPU TDR/OOM."""
+    """Cache all MDX sessions on 80GB H100 CUDA when AUDIO_CUDA_KEEP_MODELS=1; single session otherwise."""
     global _ACTIVE_MDX_PATH, _ACTIVE_MDX_SESS
     if np is None or ort is None or not model_path.is_file():
         raise RuntimeError(missing_msg)
+    keep_cuda = (
+        os.environ.get("AUDIO_CUDA_KEEP_MODELS", "").strip().lower() in ("1", "true", "yes")
+        and "CUDAExecutionProvider" in _get_providers()
+    )
     with _DML_LOCK:
+        if keep_cuda:
+            cached = _CUDA_MDX_CACHE.get(model_path)
+            if cached is not None:
+                return cached
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = _CPU_THREADS
+            opts.inter_op_num_threads = 1
+            try:
+                sess = _create_session(model_path, opts)
+            except Exception:
+                _CUDA_MDX_CACHE.clear()
+                _release_other_ai_sessions()
+                sess = _create_session(model_path, opts)
+            _CUDA_MDX_CACHE[model_path] = sess
+            return sess
         if _ACTIVE_MDX_SESS is not None and _ACTIVE_MDX_PATH == model_path:
             return _ACTIVE_MDX_SESS
         if _ACTIVE_MDX_SESS is not None:
@@ -333,7 +361,9 @@ def _run_mdx_chunks(
     total_chunks = max(1, (max(0, total_samples - chunk_samples) + step_samples - 1) // step_samples + 1)
     pos = 0
     chunk_idx = 0
-    using_dml = "DmlExecutionProvider" in (sess.get_providers() or [])
+    provs = sess.get_providers() or []
+    using_cuda = any(p in provs for p in ("TensorrtExecutionProvider", "CUDAExecutionProvider"))
+    using_dml = "DmlExecutionProvider" in provs
     batch_size = 1 if using_dml else 2
     pending: list[tuple[int, int, int, Any]] = []
 
@@ -392,6 +422,82 @@ def _run_mdx_chunks(
                 pred = _istft_stereo(spec_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=0) * compensate
             _accumulate(c_pos, c_end, c_len, pred)
         pending.clear()
+
+    if using_cuda and total_chunks > 1:
+        if dim_t <= 256:
+            cuda_bs = max(1, int(os.environ.get("AUDIO_CUDA_MDX_BATCH", "8")))
+        else:
+            cuda_bs = max(1, int(os.environ.get("AUDIO_CUDA_MDX_BATCH_512", "4")))
+        effective_bs = cuda_bs
+        starts = list(range(0, max(1, total_samples - chunk_samples + 1), step_samples))
+        if not starts or (starts[-1] + chunk_samples < total_samples):
+            last_start = starts[-1] + step_samples if starts else 0
+            if last_start < total_samples:
+                starts.append(last_start)
+
+        def _run_cuda_batch(specs: list[Any]) -> Any:
+            nonlocal effective_bs
+            if len(specs) == 1:
+                with _DML_LOCK:
+                    return sess.run([out_name], {in_name: specs[0]})[0]
+            out_parts: list[Any] = []
+            i = 0
+            while i < len(specs):
+                sub = specs[i : i + effective_bs]
+                if len(sub) == 1:
+                    with _DML_LOCK:
+                        out_parts.append(sess.run([out_name], {in_name: sub[0]})[0])
+                    i += 1
+                    continue
+                try:
+                    batch_in = np.concatenate(sub, axis=0)
+                    with _DML_LOCK:
+                        out_parts.append(sess.run([out_name], {in_name: batch_in})[0])
+                    i += len(sub)
+                except Exception:
+                    effective_bs = max(1, len(sub) // 2)
+            return out_parts[0] if len(out_parts) == 1 else np.concatenate(out_parts, axis=0)
+
+        batches = [starts[i : i + cuda_bs] for i in range(0, len(starts), cuda_bs)]
+
+        def _prep_batch(b_starts: list[int], ex: ThreadPoolExecutor) -> list[tuple[int, int, int, Any]]:
+            return list(ex.map(_prepare_stft, b_starts))
+
+        def _istft_batch(
+            batch_out: Any,
+            meta_list: list[tuple[int, int, int, Any]],
+            ex: ThreadPoolExecutor,
+        ) -> list[tuple[int, int, int, Any]]:
+            def _one(idx_item: tuple[int, tuple[int, int, int, Any]]) -> tuple[int, int, int, Any]:
+                idx, (c_pos, c_end, c_len, _) = idx_item
+                pred = _istft_stereo(batch_out, win, c_len, n_fft, dim_f, dim_t, batch_idx=idx) * compensate
+                return c_pos, c_end, c_len, pred
+
+            return list(ex.map(_one, enumerate(meta_list)))
+
+        n_workers = max(2, min(8, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=n_workers) as stft_ex, ThreadPoolExecutor(max_workers=n_workers) as post_ex:
+            curr_meta = _prep_batch(batches[0], stft_ex)
+            prev_post_fut: Any = None
+            for b_idx, _ in enumerate(batches):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Đã hủy")
+                next_meta_fut = (
+                    stft_ex.submit(_prep_batch, batches[b_idx + 1], stft_ex)
+                    if (b_idx + 1 < len(batches))
+                    else None
+                )
+                batch_out = _run_cuda_batch([item[3] for item in curr_meta])
+                if prev_post_fut is not None:
+                    for c_pos, c_end, c_len, pred in prev_post_fut.result():
+                        _accumulate(c_pos, c_end, c_len, pred)
+                prev_post_fut = post_ex.submit(_istft_batch, batch_out, curr_meta, post_ex)
+                if next_meta_fut is not None:
+                    curr_meta = next_meta_fut.result()
+            if prev_post_fut is not None:
+                for c_pos, c_end, c_len, pred in prev_post_fut.result():
+                    _accumulate(c_pos, c_end, c_len, pred)
+        return pred_out
 
     if batch_size == 1 and total_chunks > 1:
         starts = list(range(0, max(1, total_samples - chunk_samples + 1), step_samples))

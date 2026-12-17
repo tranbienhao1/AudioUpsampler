@@ -22,7 +22,7 @@ for _p in (str(_ROOT_DIR), _CORE_DIR):
         sys.path.insert(0, _p)
 
 from audio_metrics import format_audio_inspection
-import colab_client
+import modal_client
 import smart_album_seq
 import smart_archive
 import smart_autochapter
@@ -168,11 +168,10 @@ class UpsampleApp(tk.Tk):
         self.auto_monobass_var = tk.BooleanVar(value=False)
         self.analog_warmth_var = tk.StringVar(value="")
         self.ultra_smooth_var = tk.BooleanVar(value=False)
-        self.colab_enabled_var = tk.BooleanVar(value=False)
-        self.colab_url_var = tk.StringVar(value="")
-        self.colab_token_var = tk.StringVar(value="")
-        self.colab_sync_file_var = tk.StringVar(value="")
-        self.colab_auto_shutdown_var = tk.BooleanVar(value=True)
+        self.modal_enabled_var = tk.BooleanVar(value=False)
+        self.modal_url_var = tk.StringVar(value="")
+        self.modal_api_key_var = tk.StringVar(value="")
+        self.modal_timeout_var = tk.DoubleVar(value=modal_client.DEFAULT_TIMEOUT_SEC)
         self.filter_text_var = tk.StringVar(value="")
         self.filter_state_var = tk.StringVar(value="Tất cả")
         self.queue_est_var = tk.StringVar(value="")
@@ -182,6 +181,7 @@ class UpsampleApp(tk.Tk):
         self.status_var = tk.StringVar(value="Kéo-thả tệp/thư mục, thêm tệp hoặc dán link YouTube rồi bấm Bắt đầu.")
 
         self._running = False
+        self._last_run_used_modal = False
         self._watcher: Any = None
         self._batch_gate = smart_throttle.BatchGate()
         self._sched_cancel = threading.Event()
@@ -205,7 +205,14 @@ class UpsampleApp(tk.Tk):
         hdr_left = ttk.Frame(hdr_row)
         hdr_left.pack(side="left", fill="x", expand=True)
         ttk.Label(hdr_left, text="Audio Upsampler & Phục chế AI", font=("Segoe UI", 15, "bold")).pack(anchor="w")
-        ttk.Label(hdr_left, text=get_ai_runtime_summary(), style="Accent.TLabel", font=("Segoe UI", 9)).pack(anchor="w")
+        saved_modal_cfg = modal_client.load_saved_modal_config(_SETTINGS_PATH)
+        init_rt_text = (
+            "AI Engine: Modal Serverless GPU (Scale-to-Zero) | Không nạp AI lên máy cục bộ"
+            if saved_modal_cfg.get("modal_enabled")
+            else get_ai_runtime_summary()
+        )
+        self.runtime_lbl_var = tk.StringVar(value=init_rt_text)
+        ttk.Label(hdr_left, textvariable=self.runtime_lbl_var, style="Accent.TLabel", font=("Segoe UI", 9)).pack(anchor="w")
         self.theme_btn = ttk.Button(hdr_row, text="Chế độ Tối", style="Secondary.TButton", command=self._toggle_theme)
         self.theme_btn.pack(side="right", anchor="n")
         ttk.Button(hdr_row, text="Chẩn đoán", style="Secondary.TButton", command=self._run_doctor).pack(
@@ -213,8 +220,8 @@ class UpsampleApp(tk.Tk):
         )
         self.watch_btn = ttk.Button(hdr_row, text="Theo dõi thư mục", style="Secondary.TButton", command=self._toggle_watch_folder)
         self.watch_btn.pack(side="right", anchor="n", padx=(0, 6))
-        self.colab_btn = ttk.Button(hdr_row, text="Colab GPU", style="Secondary.TButton", command=self._open_colab_settings_dialog)
-        self.colab_btn.pack(side="right", anchor="n", padx=(0, 6))
+        self.modal_btn = ttk.Button(hdr_row, text="Modal GPU", style="Secondary.TButton", command=self._open_modal_settings_dialog)
+        self.modal_btn.pack(side="right", anchor="n", padx=(0, 6))
 
         # Card 1: Quick Presets (2x4 curated smart workflows)
         preset_card = ttk.LabelFrame(frame, text="Preset nhanh (1-Click)", style="Card.TLabelframe")
@@ -598,8 +605,10 @@ class UpsampleApp(tk.Tk):
         act_row.grid(row=1, column=0, sticky="ew", pady=(0, 2))
         self.bar = ttk.Progressbar(act_row, mode="determinate")
         self.bar.pack(side="left", fill="x", expand=True, padx=(0, 10))
-        self.start_btn = ttk.Button(act_row, text="Bắt đầu", style="Accent.TButton", width=14, command=self._start)
+        self.start_btn = ttk.Button(act_row, text="Bắt đầu Nội bộ", style="Secondary.TButton", width=15, command=lambda: self._start(use_modal=False))
         self.start_btn.pack(side="left")
+        self.start_modal_btn = ttk.Button(act_row, text="Bắt đầu Modal", style="Accent.TButton", width=15, command=lambda: self._start(use_modal=True))
+        self.start_modal_btn.pack(side="left", padx=(6, 0))
         self.pause_btn = ttk.Button(act_row, text="Tạm dừng", style="Secondary.TButton", width=10, command=self._toggle_pause, state="disabled")
         self.pause_btn.pack(side="left", padx=(6, 0))
         self.cancel_btn = ttk.Button(act_row, text="Hủy", style="Danger.TButton", width=9, command=self._cancel, state="disabled")
@@ -716,12 +725,15 @@ class UpsampleApp(tk.Tk):
         self._refresh_queue_estimate()
 
     def _refresh_queue_estimate(self) -> None:
-        try:
-            import ai_ort
+        if bool(self.modal_enabled_var.get()):
+            has_gpu = True
+        else:
+            try:
+                import ai_ort
 
-            has_gpu = ai_ort.has_gpu_provider(ai_ort.get_ort_providers())
-        except Exception:
-            has_gpu = False
+                has_gpu = ai_ort.has_gpu_provider(ai_ort.get_ort_providers())
+            except Exception:
+                has_gpu = False
         fmt = FORMAT_LABEL_TO_KEY.get(self.format_var.get(), "flac16")
         clean = CLEAN_LABEL_TO_KEY.get(self.clean_var.get(), "auto")
         rate_str = self.rate_var.get()
@@ -806,11 +818,10 @@ class UpsampleApp(tk.Tk):
             "auto_monobass": bool(self.auto_monobass_var.get()),
             "analog_warmth": self.analog_warmth_var.get(),
             "ultra_smooth": bool(self.ultra_smooth_var.get()),
-            "colab_enabled": bool(self.colab_enabled_var.get()),
-            "colab_url": self.colab_url_var.get(),
-            "colab_token": self.colab_token_var.get(),
-            "colab_sync_file": self.colab_sync_file_var.get(),
-            "colab_auto_shutdown": bool(self.colab_auto_shutdown_var.get()),
+            "modal_enabled": bool(self.modal_enabled_var.get()),
+            "modal_url": self.modal_url_var.get(),
+            "modal_api_key": self.modal_api_key_var.get(),
+            "modal_timeout": max(600.0, float(self.modal_timeout_var.get())),
             "name_template": self.name_template_var.get(),
             "webhook_url": self.webhook_url_var.get(),
             "post_cmd": self.post_cmd_var.get(),
@@ -832,9 +843,8 @@ class UpsampleApp(tk.Tk):
             ("webhook_url", self.webhook_url_var),
             ("post_cmd", self.post_cmd_var),
             ("analog_warmth", self.analog_warmth_var),
-            ("colab_url", self.colab_url_var),
-            ("colab_token", self.colab_token_var),
-            ("colab_sync_file", self.colab_sync_file_var),
+            ("modal_url", self.modal_url_var),
+            ("modal_api_key", self.modal_api_key_var),
             ("post_action", self.post_action_var),
         ):
             val = data.get(key)
@@ -875,17 +885,19 @@ class UpsampleApp(tk.Tk):
             ("auto_declip", self.auto_declip_var),
             ("auto_monobass", self.auto_monobass_var),
             ("ultra_smooth", self.ultra_smooth_var),
-            ("colab_enabled", self.colab_enabled_var),
-            ("colab_auto_shutdown", self.colab_auto_shutdown_var),
+            ("modal_enabled", self.modal_enabled_var),
         ):
             val = data.get(key)
             if isinstance(val, bool):
                 var.set(val)
+        mt_val = data.get("modal_timeout")
+        if isinstance(mt_val, (int, float)):
+            self.modal_timeout_var.set(max(600.0, float(mt_val)))
         theme_val = data.get("theme")
         if isinstance(theme_val, str) and theme_val.lower() in {"light", "dark"}:
             self._theme_mode = theme_val.lower()
             self._apply_ui_colors()
-        self._refresh_colab_button()
+        self._refresh_modal_button()
         ap_val = data.get("active_preset")
         if isinstance(ap_val, str) and ap_val in QUICK_PRESETS:
             self._active_preset = ap_val
@@ -1747,10 +1759,30 @@ class UpsampleApp(tk.Tk):
         self._sched_cancel.set()
         self._cancel_event.set()
         self._batch_gate.resume()
-        self.status_var.set("Đang hủy tiến trình FFmpeg...")
         with self._proc_lock:
             for proc in list(self._active_procs):
                 _kill_process_tree(proc)
+        modal_u = self.modal_url_var.get().strip()
+        if (self._last_run_used_modal or bool(self.modal_enabled_var.get())) and modal_u:
+            self.status_var.set("Đang hủy & tắt hoàn toàn GPU trên Modal...")
+            modal_k = self.modal_api_key_var.get().strip()
+
+            def _abort_modal_bg() -> None:
+                res = modal_client.abort_modal_completely(modal_u, modal_k)
+                cnt = int(res.get("containers_stopped", 0))
+                msg = (
+                    f"Đã hủy và tắt hoàn toàn {cnt} container GPU trên Modal."
+                    if cnt > 0
+                    else "Đã hủy và dừng hoàn toàn tiến trình trên Modal GPU."
+                )
+                try:
+                    self.after(0, lambda m=msg: self.status_var.set(m))
+                except Exception:
+                    pass
+
+            threading.Thread(target=_abort_modal_bg, daemon=True).start()
+        else:
+            self.status_var.set("Đang hủy tiến trình FFmpeg...")
 
     def _toggle_pause(self) -> None:
         if not self._running:
@@ -1985,95 +2017,105 @@ class UpsampleApp(tk.Tk):
         ttk.Button(b_row, text="Lưu", style="Accent.TButton", command=_save_dlg).pack(side="left")
         ttk.Button(b_row, text="Đóng", style="Secondary.TButton", command=dlg.destroy).pack(side="left", padx=(6, 0))
 
-    def _refresh_colab_button(self) -> None:
-        if hasattr(self, "colab_btn"):
-            if bool(self.colab_enabled_var.get()):
-                self.colab_btn.configure(text="Colab GPU: BẬT", style="ActivePreset.TButton")
+    def _refresh_modal_button(self) -> None:
+        if hasattr(self, "modal_btn"):
+            if bool(self.modal_enabled_var.get()):
+                self.modal_btn.configure(text="Modal GPU: BẬT", style="ActivePreset.TButton")
+                if hasattr(self, "runtime_lbl_var"):
+                    self.runtime_lbl_var.set(
+                        "AI Engine: Modal Serverless GPU (Scale-to-Zero) | Không nạp AI lên máy cục bộ"
+                    )
             else:
-                self.colab_btn.configure(text="Colab GPU", style="Secondary.TButton")
+                self.modal_btn.configure(text="Modal GPU", style="Secondary.TButton")
+                if hasattr(self, "runtime_lbl_var"):
+                    self.runtime_lbl_var.set(get_ai_runtime_summary())
 
-    def _resolve_colab_runtime_endpoint(self) -> tuple[str, str]:
-        if not bool(self.colab_enabled_var.get()):
-            return "", ""
-        return colab_client.resolve_colab_endpoint(
-            self.colab_url_var.get(),
-            self.colab_token_var.get(),
-            self.colab_sync_file_var.get(),
-        )
+    def _resolve_modal_runtime_endpoint(self, force_modal: bool | None = None) -> tuple[str, str, float]:
+        use_m = bool(self.modal_enabled_var.get()) if force_modal is None else bool(force_modal)
+        if not use_m:
+            return "", "", modal_client.DEFAULT_TIMEOUT_SEC
+        u = modal_client.normalize_endpoint_url(self.modal_url_var.get())
+        if not u:
+            raise ValueError("Chưa nhập Modal Endpoint URL trong nút [Modal GPU].")
+        k = self.modal_api_key_var.get().strip()
+        try:
+            to_sec = max(600.0, float(self.modal_timeout_var.get()))
+        except (TypeError, ValueError, tk.TclError):
+            to_sec = modal_client.DEFAULT_TIMEOUT_SEC
+        return u, k, to_sec
 
-    def _open_colab_settings_dialog(self) -> None:
+    def _open_modal_settings_dialog(self) -> None:
         import webbrowser
 
         dlg = tk.Toplevel(self)
-        dlg.title("Colab GPU Offload (Chạy AI trên Colab & Tự tắt máy ảo)")
+        dlg.title("Modal Serverless GPU (Tự đánh thức GPU & Tự tắt về 0)")
         dlg.resizable(False, False)
         dlg.transient(self)
         frm = ttk.Frame(dlg, padding=14)
         frm.pack(fill="both", expand=True)
         frm.columnconfigure(1, weight=1)
 
-        en_var = tk.BooleanVar(value=bool(self.colab_enabled_var.get()))
-        auto_sd_var = tk.BooleanVar(value=bool(self.colab_auto_shutdown_var.get()))
-        url_var = tk.StringVar(value=self.colab_url_var.get())
-        tok_var = tk.StringVar(value=self.colab_token_var.get())
-        default_sf = colab_client.find_default_sync_file()
-        sync_var = tk.StringVar(value=self.colab_sync_file_var.get() or (str(default_sf) if default_sf else ""))
-        health_var = tk.StringVar(value="Chưa kiểm tra kết nối Colab.")
+        en_var = tk.BooleanVar(value=bool(self.modal_enabled_var.get()))
+        url_var = tk.StringVar(value=self.modal_url_var.get())
+        key_var = tk.StringVar(value=self.modal_api_key_var.get())
+        show_key_var = tk.BooleanVar(value=False)
+        to_var = tk.StringVar(value=str(int(max(600.0, float(self.modal_timeout_var.get())))))
+        health_var = tk.StringVar(value="Nhập URL cố định sau khi deploy Modal (tự tắt về 0 sau 20s không dùng).")
 
         ttk.Checkbutton(
             frm,
-            text="Bật xử lý AI trên Google Colab GPU (không tốn CPU/RAM máy này)",
+            text="Bật xử lý AI trên Modal Serverless GPU (không nạp AI vào RAM/CPU máy này)",
             variable=en_var,
-        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 8))
+
+        ttk.Label(frm, text="Modal Endpoint URL (cố định):").grid(row=1, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=url_var, width=50).grid(row=1, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
+
+        ttk.Label(frm, text="API Key (X-API-Key):").grid(row=2, column=0, sticky="w", pady=4)
+        key_entry = ttk.Entry(frm, textvariable=key_var, width=42, show="*")
+        key_entry.grid(row=2, column=1, sticky="ew", padx=(8, 0), pady=4)
         ttk.Checkbutton(
             frm,
-            text="Tự tắt máy ảo Colab ngay khi xử lý & tải xong file về máy",
-            variable=auto_sd_var,
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(0, 8))
+            text="Hiện",
+            variable=show_key_var,
+            command=lambda: key_entry.configure(show="" if show_key_var.get() else "*"),
+        ).grid(row=2, column=2, padx=(6, 0), pady=4)
 
-        ttk.Label(frm, text="URL Server (hoặc URL|TOKEN):").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=url_var, width=48).grid(row=2, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
+        ttk.Label(frm, text="Client Timeout (giây, >= 600):").grid(row=3, column=0, sticky="w", pady=4)
+        ttk.Entry(frm, textvariable=to_var, width=16).grid(row=3, column=1, sticky="w", padx=(8, 0), pady=4)
 
-        ttk.Label(frm, text="Bearer Token:").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=tok_var, width=48).grid(row=3, column=1, columnspan=2, sticky="ew", padx=(8, 0), pady=4)
-
-        ttk.Label(frm, text="File sync Google Drive (tùy chọn):").grid(row=4, column=0, sticky="w", pady=4)
-        ttk.Entry(frm, textvariable=sync_var, width=40).grid(row=4, column=1, sticky="ew", padx=(8, 0), pady=4)
-
-        def _browse_sync() -> None:
-            fn = filedialog.askopenfilename(filetypes=(("JSON", "*.json"), ("Tất cả", "*.*")))
-            if fn:
-                sync_var.set(fn)
-
-        ttk.Button(frm, text="Chọn...", style="Secondary.TButton", command=_browse_sync).grid(row=4, column=2, padx=(6, 0), pady=4)
         ttk.Label(frm, textvariable=health_var, style="Accent.TLabel", wraplength=540).grid(
-            row=5, column=0, columnspan=3, sticky="w", pady=(6, 4)
+            row=4, column=0, columnspan=3, sticky="w", pady=(8, 4)
         )
 
         def _apply_vars() -> None:
-            raw_u, raw_t = colab_client.parse_connection_string(url_var.get(), tok_var.get())
-            if raw_u:
-                url_var.set(raw_u)
-            if raw_t:
-                tok_var.set(raw_t)
-            self.colab_enabled_var.set(bool(en_var.get()))
-            self.colab_url_var.set(url_var.get().strip())
-            self.colab_token_var.set(tok_var.get().strip())
-            self.colab_sync_file_var.set(sync_var.get().strip())
-            self.colab_auto_shutdown_var.set(bool(auto_sd_var.get()))
-            self._refresh_colab_button()
+            clean_u = modal_client.normalize_endpoint_url(url_var.get())
+            if clean_u:
+                url_var.set(clean_u)
+            try:
+                t_val = max(600.0, float(to_var.get().strip() or "3600"))
+            except ValueError:
+                t_val = modal_client.DEFAULT_TIMEOUT_SEC
+            self.modal_enabled_var.set(bool(en_var.get()))
+            self.modal_url_var.set(clean_u)
+            self.modal_api_key_var.set(key_var.get().strip())
+            self.modal_timeout_var.set(t_val)
+            self._refresh_modal_button()
             self._save_settings()
 
         def _test_conn() -> None:
-            health_var.set("Đang kiểm tra kết nối tới Colab GPU Server...")
+            health_var.set("Đang khởi động GPU trên Modal...")
 
             def _bg() -> None:
                 try:
-                    u, t = colab_client.resolve_colab_endpoint(url_var.get(), tok_var.get(), sync_var.get())
+                    u = modal_client.normalize_endpoint_url(url_var.get())
                     if not u:
-                        raise ValueError("Chưa nhập URL Colab hoặc file server_url.json.")
-                    info = colab_client.check_health(u, t)
-                    msg = f"Kết nối OK | GPU: {info.get('gpu', '?')} | {info.get('models_ready', '')}"
+                        raise ValueError("Chưa nhập Modal Endpoint URL.")
+                    info = modal_client.check_health(u, key_var.get().strip(), timeout=120.0)
+                    msg = (
+                        f"Kết nối OK | GPU: {info.get('gpu', '?')} | "
+                        f"Scale-to-zero: {info.get('scaledown_window', 20)}s | {info.get('models_ready', '')}"
+                    )
                 except Exception as exc:
                     msg = f"Lỗi: {exc}"
                 try:
@@ -2083,30 +2125,21 @@ class UpsampleApp(tk.Tk):
 
             threading.Thread(target=_bg, daemon=True).start()
 
-        def _shutdown_now() -> None:
-            try:
-                u, t = colab_client.resolve_colab_endpoint(url_var.get(), tok_var.get(), sync_var.get())
-                ok_sd = colab_client.request_shutdown(u, t, delay_sec=0.5, reason="manual_ui")
-                health_var.set("Đã gửi lệnh tắt máy ảo Colab." if ok_sd else "Không gửi được lệnh tắt Colab.")
-            except Exception as exc:
-                health_var.set(f"Lỗi: {exc}")
-
         b_row = ttk.Frame(frm)
-        b_row.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(10, 0))
+        b_row.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(10, 0))
         ttk.Button(
             b_row,
-            text="Mở Notebook Colab",
+            text="Mở Modal Dashboard",
             style="Secondary.TButton",
-            command=lambda: webbrowser.open(colab_client.COLAB_NOTEBOOK_URL),
+            command=lambda: webbrowser.open(modal_client.MODAL_DASHBOARD_URL),
         ).pack(side="left")
         ttk.Button(b_row, text="Kiểm tra kết nối", style="Secondary.TButton", command=_test_conn).pack(side="left", padx=(6, 0))
-        ttk.Button(b_row, text="Tắt Colab ngay", style="Secondary.TButton", command=_shutdown_now).pack(side="left", padx=(6, 0))
         ttk.Button(b_row, text="Đóng", style="Secondary.TButton", command=dlg.destroy).pack(side="right")
         ttk.Button(
             b_row,
             text="Lưu",
             style="Accent.TButton",
-            command=lambda: (_apply_vars(), self.status_var.set("Đã lưu cấu hình Colab GPU Server."), dlg.destroy()),
+            command=lambda: (_apply_vars(), self.status_var.set("Đã lưu cấu hình Modal Serverless GPU."), dlg.destroy()),
         ).pack(side="right", padx=(0, 6))
 
     def _dispatch_post_notifications(self, summary: str, ok: int, skip: int, err_cnt: int, total_mb: float, elapsed_sec: float, out_dir: Path | None) -> None:
@@ -2775,9 +2808,19 @@ class UpsampleApp(tk.Tk):
             self.yt_text.insert("1.0", "\n".join(merged))
         self._update_yt_count()
 
-    def _start(self) -> None:
+    def _start(self, use_modal: bool | None = None) -> None:
         if self._running:
             return
+        eff_modal = bool(self.modal_enabled_var.get()) if use_modal is None else bool(use_modal)
+        if eff_modal:
+            try:
+                u = modal_client.normalize_endpoint_url(self.modal_url_var.get())
+                if not u:
+                    raise ValueError("Chưa nhập Modal Endpoint URL.")
+            except Exception as exc:
+                messagebox.showinfo("Modal GPU", f"{exc}\nHãy cấu hình URL & API Key rồi bấm Lưu.")
+                self._open_modal_settings_dialog()
+                return
         self._save_settings()
         raw_yt = self._get_yt_raw().strip()
         if not self.files and not raw_yt:
@@ -2805,7 +2848,9 @@ class UpsampleApp(tk.Tk):
         self._cancel_event.clear()
         self._batch_gate.resume()
         self._running = True
+        self._last_run_used_modal = eff_modal
         self.start_btn.configure(state="disabled")
+        self.start_modal_btn.configure(state="disabled")
         self.pause_btn.configure(text="Tạm dừng", state="normal")
         self.retry_btn.configure(state="disabled")
         self.yt_load_btn.configure(state="disabled")
@@ -2815,10 +2860,12 @@ class UpsampleApp(tk.Tk):
             target_dir = out_dir.expanduser().resolve() if out_dir is not None else (Path.home() / "Downloads" / "AudioUpsampler_YT")
             self.bar.configure(maximum=len(yt_urls) * 100, value=0)
             skip_note = f" (bỏ qua {len(yt_invalid)} dòng lỗi)" if yt_invalid else ""
-            self.status_var.set(f"Đang xử lý {len(yt_urls)} link YouTube{skip_note}...")
+            mode_tag = " [Modal GPU]" if eff_modal else " [Nội bộ]"
+            self.status_var.set(f"Đang xử lý {len(yt_urls)} link YouTube{skip_note}{mode_tag}...")
             threading.Thread(
                 target=self._youtube_worker,
                 args=(yt_urls, yt_invalid, target_dir, rate, overwrite, clean, normalize, fmt, resume, export_stems, ai_shifts, ref_path, package_rar),
+                kwargs={"use_modal": eff_modal},
                 daemon=True,
             ).start()
             return
@@ -2830,13 +2877,15 @@ class UpsampleApp(tk.Tk):
         if bool(self.smart_sort_var.get()) and len(indexed_entries) >= 2:
             indexed_entries = smart_system.sort_entries_shortest_first(indexed_entries)
         self.bar.configure(maximum=len(self.files) * 100, value=0)
-        self.status_var.set(f"Đang phân tích & chuẩn bị {len(self.files)} tệp...")
+        mode_tag = " [Modal GPU]" if eff_modal else " [Nội bộ]"
+        self.status_var.set(f"Đang phân tích & chuẩn bị {len(self.files)} tệp{mode_tag}...")
         threading.Thread(
             target=self._worker,
             args=(
                 indexed_entries, out_dir, rate, overwrite, clean,
                 normalize, fmt, keep_tree, resume, export_stems, ai_shifts, ref_path, package_rar, yt_after,
             ),
+            kwargs={"use_modal": eff_modal},
             daemon=True,
         ).start()
 
@@ -2868,6 +2917,7 @@ class UpsampleApp(tk.Tk):
         self._batch_gate.resume()
         self._running = True
         self.start_btn.configure(state="disabled")
+        self.start_modal_btn.configure(state="disabled")
         self.pause_btn.configure(text="Tạm dừng", state="normal")
         self.retry_btn.configure(state="disabled")
         self.yt_load_btn.configure(state="disabled")
@@ -2880,6 +2930,7 @@ class UpsampleApp(tk.Tk):
             threading.Thread(
                 target=self._youtube_worker,
                 args=(yt_after[0], yt_after[1], target_dir, rate, overwrite, clean, normalize, fmt, resume, export_stems, ai_shifts, ref_path, package_rar),
+                kwargs={"use_modal": self._last_run_used_modal},
                 daemon=True,
             ).start()
             return
@@ -2894,6 +2945,7 @@ class UpsampleApp(tk.Tk):
                 failed_items, out_dir, rate, overwrite, clean,
                 normalize, fmt, keep_tree, resume, export_stems, ai_shifts, ref_path, package_rar, yt_after,
             ),
+            kwargs={"use_modal": self._last_run_used_modal},
             daemon=True,
         ).start()
 
@@ -2959,6 +3011,7 @@ class UpsampleApp(tk.Tk):
         ref_path: Path | None,
         package_rar: bool,
         local_summary: str | None = None,
+        use_modal: bool | None = None,
     ) -> None:
         import yt_download
 
@@ -2978,12 +3031,14 @@ class UpsampleApp(tk.Tk):
         next_dl_fut: Any = None
         smart_system.cleanup_orphan_part_files(target_dir)
         smart_system.prevent_sleep(True)
-        colab_url, colab_tok = ("", "")
-        if bool(self.colab_enabled_var.get()):
+        modal_url, modal_key, modal_timeout = ("", "", modal_client.DEFAULT_TIMEOUT_SEC)
+        use_m = bool(self.modal_enabled_var.get()) if use_modal is None else bool(use_modal)
+        if use_m:
             try:
-                colab_url, colab_tok = self._resolve_colab_runtime_endpoint()
+                modal_url, modal_key, modal_timeout = self._resolve_modal_runtime_endpoint(force_modal=True)
+                self.after(0, lambda: self.status_var.set("Đang khởi động GPU trên Modal..."))
             except Exception as exc:
-                err.append(f"Colab: {exc}")
+                err.append(f"Modal: {exc}")
         try:
             for u_idx, url in enumerate(urls):
                 if self._cancel_event.is_set():
@@ -3131,9 +3186,9 @@ class UpsampleApp(tk.Tk):
                                 eff_warmth = str(ov.get("analog_warmth", eff_warmth))
                                 eff_ultra_smooth = bool(ov.get("ultra_smooth", eff_ultra_smooth))
                                 rule_tag = f"Rule({rname})"
-                        if colab_url:
-                            dest = colab_client.offload_upsample(
-                                mp3_path, target_dir, colab_url, colab_tok,
+                        if modal_url:
+                            dest = modal_client.offload_upsample(
+                                mp3_path, target_dir, modal_url, modal_key,
                                 sample_rate=rate, overwrite=overwrite, clean=eff_clean,
                                 normalize=eff_norm, info_out=notes, output_format=eff_fmt,
                                 cancel_event=self._cancel_event, progress_cb=on_up,
@@ -3147,7 +3202,7 @@ class UpsampleApp(tk.Tk):
                                 podcast_polish=eff_pod, auto_dehum=eff_dehum,
                                 auto_declip=eff_declip, auto_monobass=eff_mono,
                                 analog_warmth=eff_warmth, ultra_smooth=eff_ultra_smooth,
-                                auto_bpm_key=eff_bpm,
+                                auto_bpm_key=eff_bpm, timeout=modal_timeout,
                             )
                         else:
                             dest = upsample_with_smart_retry(
@@ -3240,9 +3295,6 @@ class UpsampleApp(tk.Tk):
             f"{'Đã hủy. ' if self._cancel_event.is_set() else ''}"
             f"Xong trong {elapsed:.1f}s ({total_urls} link): tải {dl_count} MP3, upsample {ok} thành công, {skip} bỏ qua, {len(err)} lỗi."
         )
-        if colab_url and ok > 0 and not self._cancel_event.is_set() and bool(self.colab_auto_shutdown_var.get()):
-            if colab_client.request_shutdown(colab_url, colab_tok, delay_sec=1.5, reason="yt_batch_complete"):
-                summary += "\nColab GPU: Đã gửi lệnh tự tắt máy ảo Colab."
         if total_urls >= 2 and target_dir.exists():
             rpt = _write_batch_report(target_dir, summary, ok_lines, skip_lines, err)
             smart_report.write_html_batch_report(target_dir, summary, ok_items, skip_lines, err)
@@ -3267,6 +3319,7 @@ class UpsampleApp(tk.Tk):
             self._running = False
             self.status_var.set(summary)
             self.start_btn.configure(state="normal")
+            self.start_modal_btn.configure(state="normal")
             self.pause_btn.configure(text="Tạm dừng", state="disabled")
             self.retry_btn.configure(
                 state="normal" if (failed_urls or any(v == "error" for v in self._row_states.values())) else "disabled"
@@ -3303,6 +3356,7 @@ class UpsampleApp(tk.Tk):
         ref_path: Path | None,
         package_rar: bool,
         yt_after: tuple[list[str], list[str]] | None = None,
+        use_modal: bool | None = None,
     ) -> None:
         ok, skip, total_bytes = 0, 0, 0
         ok_lines: list[str] = []
@@ -3317,12 +3371,14 @@ class UpsampleApp(tk.Tk):
         prog_lock = threading.Lock()
         last_ui = [0.0]
 
-        batch_colab_url, batch_colab_tok = ("", "")
-        if bool(self.colab_enabled_var.get()):
+        batch_modal_url, batch_modal_key, batch_modal_timeout = ("", "", modal_client.DEFAULT_TIMEOUT_SEC)
+        use_m = bool(self.modal_enabled_var.get()) if use_modal is None else bool(use_modal)
+        if use_m:
             try:
-                batch_colab_url, batch_colab_tok = self._resolve_colab_runtime_endpoint()
+                batch_modal_url, batch_modal_key, batch_modal_timeout = self._resolve_modal_runtime_endpoint(force_modal=True)
+                self.after(0, lambda: self.status_var.set("Đang khởi động GPU trên Modal..."))
             except Exception as exc:
-                err.append(f"Colab: {exc}")
+                err.append(f"Modal: {exc}")
 
         def run_one(pos_idx: int, row_idx: int, src: Path, root_dir: Path | None) -> tuple[Path | None, list[str], float]:
             if not self._batch_gate.wait_if_paused(self._cancel_event):
@@ -3384,9 +3440,9 @@ class UpsampleApp(tk.Tk):
                     eff_warmth = str(ov.get("analog_warmth", eff_warmth))
                     eff_ultra_smooth = bool(ov.get("ultra_smooth", eff_ultra_smooth))
                     rule_tag = f"Rule({rname})"
-            if batch_colab_url:
-                dest = colab_client.offload_upsample(
-                    src, target_out, batch_colab_url, batch_colab_tok,
+            if batch_modal_url:
+                dest = modal_client.offload_upsample(
+                    src, target_out, batch_modal_url, batch_modal_key,
                     sample_rate=rate, overwrite=overwrite, clean=eff_clean,
                     normalize=eff_norm, info_out=notes, output_format=eff_fmt,
                     cancel_event=self._cancel_event, progress_cb=on_prog,
@@ -3400,7 +3456,7 @@ class UpsampleApp(tk.Tk):
                     podcast_polish=eff_pod, auto_dehum=eff_dehum,
                     auto_declip=eff_declip, auto_monobass=eff_mono,
                     analog_warmth=eff_warmth, ultra_smooth=eff_ultra_smooth,
-                    auto_bpm_key=eff_bpm,
+                    auto_bpm_key=eff_bpm, timeout=batch_modal_timeout,
                 )
             else:
                 dest = upsample_with_smart_retry(
@@ -3444,8 +3500,8 @@ class UpsampleApp(tk.Tk):
             smart_system.cleanup_orphan_part_files(out_dir)
         smart_system.prevent_sleep(True)
         safe_workers = (
-            1
-            if batch_colab_url
+            min(4, max(1, total))
+            if batch_modal_url
             else smart_throttle.recommend_safe_workers(
                 clean, smart_system.get_available_ram_gb(), _batch_max_workers(clean)
             )
@@ -3559,12 +3615,9 @@ class UpsampleApp(tk.Tk):
                 yt_urls, yt_invalid, target_dir, rate, overwrite, clean,
                 normalize, fmt, resume, export_stems, ai_shifts, ref_path, package_rar,
                 local_summary=summary,
+                use_modal=use_modal,
             )
             return
-
-        if batch_colab_url and ok > 0 and not self._cancel_event.is_set() and bool(self.colab_auto_shutdown_var.get()):
-            if colab_client.request_shutdown(batch_colab_url, batch_colab_tok, delay_sec=1.5, reason="batch_complete"):
-                summary += "\nColab GPU: Đã gửi lệnh tự tắt máy ảo Colab."
 
         detail = summary if not err else summary + "\n\n" + "\n".join(err[:6])
 
@@ -3572,6 +3625,7 @@ class UpsampleApp(tk.Tk):
             self._running = False
             self.status_var.set(summary)
             self.start_btn.configure(state="normal")
+            self.start_modal_btn.configure(state="normal")
             self.pause_btn.configure(text="Tạm dừng", state="disabled")
             self.retry_btn.configure(
                 state="normal" if any(v == "error" for v in self._row_states.values()) else "disabled"
