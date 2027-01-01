@@ -17,6 +17,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import mp3_to_flac
+import pipeline
 import smart_schedule
 
 
@@ -122,6 +123,48 @@ class TestScheduleAndMp3Upgrade(unittest.TestCase):
             self.assertIn("Upgrade Test", probe.stdout)
             with self.assertRaises(FileExistsError):
                 mp3_to_flac.convert_file(source, output_dir)
+
+    def test_auto_preserves_clean_studio_audio_without_extra_filters(self) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("FFmpeg not found in PATH")
+        with tempfile.TemporaryDirectory(prefix="test_studio_bypass_") as td:
+            root = Path(td)
+            source = root / "studio.wav"
+            output_dir = root / "out"
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:sample_rate=48000:duration=0.2",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s24le",
+                    str(source),
+                ],
+                check=True,
+            )
+            notes: list[str] = []
+            output = pipeline.upsample_to_flac(
+                source,
+                output_dir,
+                sample_rate=48000,
+                clean="auto",
+                normalize=False,
+                info_out=notes,
+                output_format="flac24",
+            )
+            self.assertIsNotNone(output)
+            self.assertTrue(output is not None and output.is_file())
+            self.assertIn("StudioBypass(bit-preserving)", " ".join(notes))
 
 
 if __name__ == "__main__":

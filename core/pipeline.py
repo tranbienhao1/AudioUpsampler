@@ -1426,6 +1426,7 @@ def upsample_to_flac(
         auto_musical_stem = False
         auto_musical_stream = False
         demucs_musical = False
+        studio_clean_bypass = False
         musical_cfg: dict[str, Any] | None = None
         vocal_ir_path: Path | None = None
         room_ir_path: Path | None = None
@@ -2137,11 +2138,33 @@ def upsample_to_flac(
 
             if auto_plan["is_studio_clean"]:
                 musical_cfg = {"enabled": False}
-                auto_pre, auto_note = build_auto_filters(
-                    stats, normalize=normalize, channels=channels, skip_denoise=True
+                studio_clean_bypass = bool(
+                    not normalize
+                    and not do_resample
+                    and reference is None
+                    and not trim_silence
+                    and not auto_fade
+                    and not fix_tags
+                    and not auto_stereo_fix
+                    and not auto_mood_tag
+                    and not auto_bpm_key
+                    and not auto_lyrics
+                    and not auto_cover
+                    and not auto_dehum
+                    and not auto_declip
+                    and not auto_monobass
+                    and not podcast_polish
+                    and not (analog_warmth or "").strip()
                 )
-                filters.extend(auto_pre)
-                notes_list.append(auto_note)
+                if studio_clean_bypass:
+                    need_limiter = False
+                    notes_list.append("StudioBypass(bit-preserving)")
+                else:
+                    auto_pre, auto_note = build_auto_filters(
+                        stats, normalize=normalize, channels=channels, skip_denoise=True
+                    )
+                    filters.extend(auto_pre)
+                    notes_list.append(auto_note)
             else:
                 if auto_plan["use_apollo"] and ai_apollo.is_available():
                     if temp_ctx is None:
@@ -2581,7 +2604,7 @@ def upsample_to_flac(
                 )
             )
 
-        if clean != "off":
+        if clean != "off" and not studio_clean_bypass:
             filters.append("asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.12:curve=cub")
             if duration_sec > 1.0:
                 fade_out_st = max(0.2, duration_sec - 0.08)
