@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "core") not in sys.path:
@@ -18,6 +19,7 @@ if str(ROOT) not in sys.path:
 
 import mp3_to_flac
 import audio_metrics
+import audio_qa
 import auto_router
 import pipeline
 import smart_schedule
@@ -206,6 +208,65 @@ class TestScheduleAndMp3Upgrade(unittest.TestCase):
             self.assertIsNotNone(output)
             self.assertTrue(output is not None and output.is_file())
             self.assertIn("StudioBypass(bit-preserving)", " ".join(notes))
+
+    def test_auto_spectral_guard_falls_back_to_transparent(self) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            self.skipTest("FFmpeg not found in PATH")
+        with tempfile.TemporaryDirectory(prefix="test_spectral_fallback_") as td:
+            root = Path(td)
+            source = root / "song.mp3"
+            output_dir = root / "out"
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-nostdin",
+                    "-y",
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=440:duration=0.2",
+                    "-b:a",
+                    "128k",
+                    str(source),
+                ],
+                check=True,
+            )
+            after = {
+                "clipped_samples": 0,
+                "true_peak_db": -2.0,
+                "phase_corr": 1.0,
+                "has_cover": False,
+                "verdict": "PASS",
+                "dr14": 10,
+            }
+            over = {
+                "before": {},
+                "after": after,
+                "diff": {"spectral": {"overprocessed": True, "severity": "strong", "max_abs_db": 9.0}},
+            }
+            clean = {
+                "before": {},
+                "after": after,
+                "diff": {"spectral": {"overprocessed": False, "severity": "light", "max_abs_db": 1.0}},
+            }
+            notes: list[str] = []
+            with patch.object(audio_qa, "audit_upsample_pair", side_effect=[over, clean]):
+                output = pipeline.upsample_to_flac(
+                    source,
+                    output_dir,
+                    sample_rate=44100,
+                    clean="auto",
+                    info_out=notes,
+                    output_format="flac24",
+                    run_qa=True,
+                )
+            self.assertIsNotNone(output)
+            self.assertTrue(output is not None and output.name.endswith("_transparent.flac"))
+            self.assertIn("SpectralFallback(auto->transparent)", " ".join(notes))
 
 
 if __name__ == "__main__":

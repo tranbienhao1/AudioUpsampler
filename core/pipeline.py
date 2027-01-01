@@ -1350,6 +1350,7 @@ def upsample_to_flac(
     analog_warmth: str = "",
     ultra_smooth: bool = False,
     routing_duration_sec: float = 0.0,
+    spectral_fallback: bool = True,
 ) -> Path | None:
     """Upsample, restore with AI/adaptive DSP, and/or normalize audio. Returns None if skipped."""
     if cancel_event and cancel_event.is_set():
@@ -3625,6 +3626,82 @@ def upsample_to_flac(
                         info_out[0] = f"{info_out[0]}, {spec_tag}"
                     else:
                         info_out.append(spec_tag)
+                    can_fallback = bool(
+                        clean == "auto"
+                        and spectral_fallback
+                        and bool(spectral_diff.get("overprocessed"))
+                        and not normalize
+                        and not do_resample
+                        and reference is None
+                        and not package_rar
+                        and not companion_format
+                        and not export_stems
+                        and not auto_quarantine
+                    )
+                    if can_fallback:
+                        backup = dest.with_name(f".{dest.name}.spectral_backup")
+                        backup.unlink(missing_ok=True)
+                        dest.replace(backup)
+                        fallback_notes: list[str] = []
+                        try:
+                            fallback_dest = upsample_to_flac(
+                                source,
+                                output_dir,
+                                sample_rate,
+                                overwrite,
+                                "transparent",
+                                normalize,
+                                fallback_notes,
+                                output_format,
+                                cancel_event=cancel_event,
+                                proc_registry=proc_registry,
+                                proc_lock=proc_lock,
+                                progress_cb=progress_cb,
+                                skip_existing=False,
+                                export_stems=False,
+                                ai_shifts=ai_shifts,
+                                reference=reference,
+                                package_rar=False,
+                                target_lufs=target_lufs,
+                                trim_silence=trim_silence,
+                                run_qa=run_qa,
+                                smart_organize=smart_organize,
+                                auto_cover=auto_cover,
+                                auto_bpm_key=auto_bpm_key,
+                                companion_format="",
+                                auto_lyrics=auto_lyrics,
+                                name_template=name_template,
+                                auto_quarantine=False,
+                                auto_fade=auto_fade,
+                                fix_tags=fix_tags,
+                                auto_stereo_fix=auto_stereo_fix,
+                                auto_mood_tag=auto_mood_tag,
+                                podcast_polish=podcast_polish,
+                                auto_dehum=auto_dehum,
+                                auto_declip=auto_declip,
+                                auto_monobass=auto_monobass,
+                                analog_warmth=analog_warmth,
+                                ultra_smooth=ultra_smooth,
+                                routing_duration_sec=routing_duration_sec,
+                                spectral_fallback=False,
+                            )
+                            if fallback_dest is not None and fallback_dest.is_file():
+                                backup.unlink(missing_ok=True)
+                                info_out.clear()
+                                info_out.extend(fallback_notes)
+                                if info_out:
+                                    info_out[0] = f"{info_out[0]}, SpectralFallback(auto->transparent)"
+                                else:
+                                    info_out.append("SpectralFallback(auto->transparent)")
+                                return fallback_dest
+                        except Exception:
+                            pass
+                        if backup.is_file() and not dest.is_file():
+                            backup.replace(dest)
+                        if info_out:
+                            info_out[0] = f"{info_out[0]}, SpectralFallbackFailed"
+                        else:
+                            info_out.append("SpectralFallbackFailed")
                 need_peak_heal = pair["after"]["clipped_samples"] > 0 or pair["after"]["true_peak_db"] > -0.8
                 phase_after = float(pair["after"].get("phase_corr", 1.0))
                 need_phase_heal = channels == 2 and phase_after < 0.15
