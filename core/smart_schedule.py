@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import math
 import re
 import threading
 import time
@@ -78,3 +79,55 @@ def wait_until_ready(
                 return False
         else:
             time.sleep(wait_for)
+
+
+def run_chained_schedule(
+    run_once: Callable[[int], int],
+    *,
+    interval_minutes: float = 30.0,
+    max_runs: int = 0,
+    stop_event: threading.Event | None = None,
+    status_cb: Callable[[str], None] | None = None,
+) -> int:
+    """Run non-overlapping batches on a recurring schedule.
+
+    The first batch starts immediately. A batch that finishes before the next
+    interval leaves the scheduler waiting for the next tick. If it runs past
+    the tick, the next batch starts immediately after the current one, so work
+    is chained without overlap or dropped schedules. ``max_runs=0`` means run
+    until interrupted or until ``stop_event`` is set.
+    """
+
+    interval_sec = float(interval_minutes) * 60.0
+    if not math.isfinite(interval_sec) or interval_sec <= 0.0:
+        raise ValueError("Khoảng lịch phải lớn hơn 0 phút")
+    if max_runs < 0:
+        raise ValueError("Số lượt lịch không được âm")
+    cancel = stop_event or threading.Event()
+    next_due = time.monotonic()
+    run_count = 0
+    had_error = False
+    while max_runs == 0 or run_count < max_runs:
+        remaining = next_due - time.monotonic()
+        if remaining > 0:
+            if status_cb is not None:
+                status_cb(f"Lượt kế tiếp sau {format_countdown(remaining)}")
+            if cancel.wait(timeout=remaining):
+                break
+        if cancel.is_set():
+            break
+        run_count += 1
+        if status_cb is not None:
+            status_cb(f"Bắt đầu lượt tự động #{run_count}")
+        try:
+            run_code = int(run_once(run_count) or 0)
+            had_error = had_error or run_code != 0
+        except KeyboardInterrupt:
+            cancel.set()
+            break
+        next_due += interval_sec
+        # A long-running batch makes the next due time overdue. Clamp it to
+        # now so the queued batch starts immediately after the current one.
+        if next_due < time.monotonic():
+            next_due = time.monotonic()
+    return 1 if had_error else 0

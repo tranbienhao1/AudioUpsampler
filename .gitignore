@@ -25,3 +25,4 @@ models/whisper/*.onnx
 upsample_settings.json
 upsample_history.json
 upsample_session.json
+scheduler_logs/

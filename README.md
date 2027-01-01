@@ -2,7 +2,9 @@
 
 Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Stem, phục chế 48 kHz (DeepFilterNet3), tái tạo dải tần cao (NovaSR & FlashSR) và chuyển đổi âm thanh sang FLAC/M4A/Opus chất lượng cao bằng **Python 3.10+**, **FFmpeg**, và **ONNX Runtime DirectML (GPU Windows)**.
 
-## Tính năng chính (v1.9.0)
+## Tính năng chính (v1.10.0)
+
+- **Lịch nâng cấp nối đuôi**: `--schedule` chạy lại mỗi 30 phút, `--schedule-minutes N` cho chu kỳ tùy chỉnh, lượt đầu chạy ngay, các lượt không chạy chồng và tự nối tiếp sau một lượt dài.
 
 - **Modal Serverless GPU (`core/modal_server.py`, `core/modal_client.py`, `MODAL_DEPLOY.md`, `v1.9.0`)**: Thay thế hoàn toàn Google Colab bằng Modal Serverless GPU (`L4` mặc định, tối đa `8×L4` song song cho bài `>= 8 phút`, `scaledown_window=2s` tự tắt về 0, timeout `3600s`, xác thực `X-API-Key`, máy local không nạp model AI vào RAM/CPU). Hỗ trợ 2 nút riêng **Bắt đầu Nội bộ** / **Bắt đầu Modal**, tự động dừng container khi bấm **Hủy**, và chạy song song tối đa 4 bài trong hàng đợi Modal.
 - **Tối ưu tốc độ & chi phí Lossless 100% (`v1.9.0`)**: Rút gọn image GPU (gỡ `tensorrt-cu12`, nạp thẳng model CUDA FP16 Tensor Core cache sẵn tại `/vol/models_fp16`), truyền tổng thời lượng gốc `routing_duration_sec` để DJ set dài (`> 15 phút`) định tuyến đúng sang `NovaSR` thay vì chạy chuỗi bài ngắn, đẩy 1 bản gốc `in_full` để từng worker `L4` tự seek/cắt trên NVMe cục bộ, truyền trung gian bằng `flac24` level `0` (lossless 100%), và `order_outputs=False` cập nhật tiến độ ngay khi từng đoạn xong.
@@ -55,4 +57,26 @@ upsample.bat "C:\Music\dj_set.mp3" --clean ai_novasr --format flac24
 upsample.bat "C:\Music\complex_mix.mp3" --clean stem_demucs --format flac24
 upsample.bat "C:\Music\live_reverb.mp3" --clean dereverb
 upsample.bat "C:\Music\noisy_rec.mp3" --clean restore_pro
+```
+
+## Lịch nâng cấp tự động nối đuôi
+
+Có thể để tool quét lại thư mục theo chu kỳ 30 phút. Lượt đầu chạy ngay, các
+lượt không chạy chồng lên nhau và tệp đã có đầu ra sẽ tự được bỏ qua.
+
+```bat
+upsample.bat "C:\Music\Incoming" -o "C:\Music\Upgraded" --clean auto --format flac24 --schedule-minutes 30
+```
+
+Với đúng chu kỳ mặc định 30 phút, có thể rút gọn thành `--schedule`.
+
+Một lượt xử lý sẽ đi hết hàng đợi hiện có. Nếu lượt đó xong sớm, các tệp còn
+trong hàng đợi được làm tiếp ngay. Nếu lượt đó kéo dài quá 30 phút, lần quét
+kế tiếp bắt đầu ngay sau khi lượt hiện tại hoàn tất. Dùng `--schedule-runs 4`
+để giới hạn bốn lượt, hoặc nhấn `Ctrl+C` để dừng lịch chạy liên tục.
+
+Trình chuyển đổi MP3→FLAC độc lập cũng hỗ trợ lịch và xử lý thư mục con.
+
+```bat
+python mp3_to_flac.py "C:\Music\Incoming" -o "C:\Music\FLAC" --recursive --schedule-minutes 30
 ```

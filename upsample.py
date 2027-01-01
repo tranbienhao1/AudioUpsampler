@@ -78,7 +78,7 @@ __all__ = [
 ]
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Upsample, phục chế AI và chuẩn hóa âm thanh gọn nhẹ.")
     parser.add_argument("inputs", nargs="*", type=str, help="Tệp, thư mục nguồn hoặc link YouTube (bỏ trống để mở GUI)")
     parser.add_argument("--youtube", action="append", default=None, help="Link YouTube cần tải audio gốc (kèm ảnh bìa 4K) rồi tự upsample")
@@ -234,11 +234,33 @@ def main() -> int:
     parser.add_argument("--preset", choices=tuple(QUICK_PRESETS.keys()), default=None, help="Áp dụng nhanh 1 Preset chuẩn GUI (smart_auto/yt_single/dj_mixset/mp3_restore/master_studio/album_hifi/apple_alac/podcast_voice)")
     parser.add_argument("--recipe", type=str, default=None, help="Áp dụng nhanh 1 Kịch bản tự động hóa (Recipe) theo tên")
     parser.add_argument("--doctor", action="store_true", help="Chẩn đoán nhanh FFmpeg, yt-dlp, WinRAR, GPU AI, RAM và ổ đĩa rồi thoát")
+    parser.add_argument(
+        "--schedule-minutes",
+        type=float,
+        default=0.0,
+        help="Lặp tự động theo chu kỳ N phút, lượt đầu chạy ngay và không chạy chồng lượt",
+    )
+    parser.add_argument("--schedule", action="store_true", help="Lặp tự động mỗi 30 phút")
+    parser.add_argument(
+        "--schedule-runs",
+        type=int,
+        default=0,
+        help="Số lượt tự động, 0 = chạy liên tục đến khi Ctrl+C",
+    )
+    parser.add_argument("--_schedule-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gui", action="store_true", help="Mở giao diện đồ họa")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.schedule and args.schedule_minutes <= 0:
+        args.schedule_minutes = 30.0
+
+    if args.schedule_runs < 0:
+        parser.error("--schedule-runs không được âm")
+    if args.schedule_runs and args.schedule_minutes <= 0:
+        parser.error("--schedule-runs cần đi cùng --schedule-minutes lớn hơn 0")
 
     if args.preset or args.recipe:
-        raw_argv = sys.argv[1:]
+        raw_argv = list(argv) if argv is not None else sys.argv[1:]
 
         def _has_flag(*flags: str) -> bool:
             return any(tok == fl or tok.startswith(f"{fl}=") for tok in raw_argv for fl in flags)
@@ -318,6 +340,53 @@ def main() -> int:
             args.analog_warmth = str(cfg_src["analog_warmth"])
         if "name_template" in cfg_src and not _has_flag("--name-template"):
             args.name_template = str(cfg_src["name_template"])
+
+    if args.schedule_minutes > 0 and not args._schedule_child:
+        if not args.inputs and not args.youtube and not args.youtube_file and not args.split_cue:
+            parser.error("--schedule-minutes cần ít nhất một tệp, thư mục hoặc nguồn YouTube")
+        schedule_argv = list(argv) if argv is not None else sys.argv[1:]
+        filtered_argv: list[str] = []
+        idx = 0
+        while idx < len(schedule_argv):
+            token = schedule_argv[idx]
+            if token == "--schedule-minutes" and idx + 1 < len(schedule_argv):
+                idx += 2
+                continue
+            if token.startswith("--schedule-minutes="):
+                idx += 1
+                continue
+            if token == "--schedule-runs" and idx + 1 < len(schedule_argv):
+                idx += 2
+                continue
+            if token.startswith("--schedule-runs="):
+                idx += 1
+                continue
+            if token != "--_schedule-child":
+                filtered_argv.append(token)
+            idx += 1
+        filtered_argv.append("--_schedule-child")
+        if "--overwrite" not in filtered_argv and not any(tok.startswith("--overwrite=") for tok in filtered_argv):
+            filtered_argv.append("--resume")
+
+        import smart_schedule
+
+        def _run_scheduled_batch(run_no: int) -> int:
+            print(f"Lịch nâng cấp: bắt đầu lượt #{run_no}...")
+            try:
+                return int(main(filtered_argv) or 0)
+            except SystemExit as exc:
+                return int(exc.code or 0) if isinstance(exc.code, int) else 1
+
+        try:
+            return smart_schedule.run_chained_schedule(
+                _run_scheduled_batch,
+                interval_minutes=args.schedule_minutes,
+                max_runs=args.schedule_runs,
+                status_cb=print,
+            )
+        except KeyboardInterrupt:
+            print("Đã dừng lịch nâng cấp.")
+            return 130
 
     if args.doctor:
         import smart_doctor
@@ -726,7 +795,7 @@ def main() -> int:
                 print(f"Modal Serverless GPU Offload: {modal_url} (timeout={modal_timeout:.0f}s)")
         safe_workers = (
             1
-            if modal_url
+            if modal_url or args._schedule_child
             else smart_throttle.recommend_safe_workers(
                 args.clean,
                 smart_system.get_available_ram_gb(),
