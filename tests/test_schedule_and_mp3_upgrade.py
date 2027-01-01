@@ -266,7 +266,7 @@ class TestScheduleAndMp3Upgrade(unittest.TestCase):
                 )
             self.assertIsNotNone(output)
             self.assertTrue(output is not None and output.name.endswith("_transparent.flac"))
-            self.assertIn("SpectralFallback(auto->transparent)", " ".join(notes))
+            self.assertIn("QualityFallback(auto->transparent)", " ".join(notes))
 
 
 if __name__ == "__main__":

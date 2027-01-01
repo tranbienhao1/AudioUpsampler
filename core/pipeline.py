@@ -3615,21 +3615,39 @@ def upsample_to_flac(
 
                 pair = qa_fut.result()
                 spectral_diff = pair.get("diff", {}).get("spectral")
+                dr14_delta = float(pair.get("diff", {}).get("dr14_delta", 0.0) or 0.0)
+                phase_delta = float(pair.get("diff", {}).get("phase_delta", 0.0) or 0.0)
+                before_phase = float(pair.get("before", {}).get("phase_corr", 1.0) or 1.0)
+                after_phase = float(pair.get("after", {}).get("phase_corr", 1.0) or 1.0)
+                dynamic_guard = dr14_delta <= -3.0
+                phase_guard = before_phase > 0.35 and after_phase < 0.15 and phase_delta <= -0.35
+                guard_reasons: list[str] = []
                 if spectral_diff:
                     spec_tag = (
                         f"SpectrumΔ({float(spectral_diff.get('max_abs_db', 0.0)):.1f}dB/"
                         f"{spectral_diff.get('severity', 'unknown')})"
                     )
                     if spectral_diff.get("overprocessed"):
+                        guard_reasons.append("spectrum")
                         spec_tag += "+Guard"
                     if info_out:
                         info_out[0] = f"{info_out[0]}, {spec_tag}"
                     else:
                         info_out.append(spec_tag)
+                if dynamic_guard:
+                    guard_reasons.append("DR")
+                if phase_guard:
+                    guard_reasons.append("phase")
+                if guard_reasons:
+                    guard_tag = f"QualityGuard({'+'.join(guard_reasons)})"
+                    if info_out:
+                        info_out[0] = f"{info_out[0]}, {guard_tag}"
+                    else:
+                        info_out.append(guard_tag)
                     can_fallback = bool(
                         clean == "auto"
                         and spectral_fallback
-                        and bool(spectral_diff.get("overprocessed"))
+                        and bool(guard_reasons)
                         and not normalize
                         and not do_resample
                         and reference is None
@@ -3690,18 +3708,18 @@ def upsample_to_flac(
                                 info_out.clear()
                                 info_out.extend(fallback_notes)
                                 if info_out:
-                                    info_out[0] = f"{info_out[0]}, SpectralFallback(auto->transparent)"
+                                    info_out[0] = f"{info_out[0]}, QualityFallback(auto->transparent)"
                                 else:
-                                    info_out.append("SpectralFallback(auto->transparent)")
+                                    info_out.append("QualityFallback(auto->transparent)")
                                 return fallback_dest
                         except Exception:
                             pass
                         if backup.is_file() and not dest.is_file():
                             backup.replace(dest)
                         if info_out:
-                            info_out[0] = f"{info_out[0]}, SpectralFallbackFailed"
+                            info_out[0] = f"{info_out[0]}, QualityFallbackFailed"
                         else:
-                            info_out.append("SpectralFallbackFailed")
+                            info_out.append("QualityFallbackFailed")
                 need_peak_heal = pair["after"]["clipped_samples"] > 0 or pair["after"]["true_peak_db"] > -0.8
                 phase_after = float(pair["after"].get("phase_corr", 1.0))
                 need_phase_heal = channels == 2 and phase_after < 0.15
