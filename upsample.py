@@ -370,7 +370,36 @@ def main(argv: list[str] | None = None) -> int:
 
         import smart_schedule
 
+        watch_paths: list[Path] = []
+        import yt_download as _schedule_yt
+
+        for raw_input in args.inputs:
+            if _schedule_yt.is_youtube_url(raw_input):
+                continue
+            candidate = Path(raw_input).expanduser()
+            if candidate.is_dir() or (candidate.is_file() and candidate.suffix.lower() in SUPPORTED_EXTENSIONS):
+                watch_paths.append(candidate)
+
+        def _scan_local_inputs() -> set[str]:
+            if not watch_paths:
+                return set()
+            try:
+                return {
+                    str(path.resolve()).casefold()
+                    for path, _root in collect_audio_entries(watch_paths)
+                }
+            except (FileNotFoundError, ValueError, OSError):
+                return set()
+
+        known_local_inputs = _scan_local_inputs()
+
+        def _has_new_local_input() -> bool:
+            current = _scan_local_inputs()
+            return any(item not in known_local_inputs for item in current)
+
         def _run_scheduled_batch(run_no: int) -> int:
+            nonlocal known_local_inputs
+            known_local_inputs = _scan_local_inputs()
             print(f"Lịch nâng cấp: bắt đầu lượt #{run_no}...")
             try:
                 return int(main(filtered_argv) or 0)
@@ -383,6 +412,8 @@ def main(argv: list[str] | None = None) -> int:
                 interval_minutes=args.schedule_minutes,
                 max_runs=args.schedule_runs,
                 status_cb=print,
+                wake_cb=_has_new_local_input if watch_paths else None,
+                poll_seconds=1.0,
             )
         except KeyboardInterrupt:
             print("Đã dừng lịch nâng cấp.")

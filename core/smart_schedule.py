@@ -88,14 +88,17 @@ def run_chained_schedule(
     max_runs: int = 0,
     stop_event: threading.Event | None = None,
     status_cb: Callable[[str], None] | None = None,
+    wake_cb: Callable[[], bool] | None = None,
+    poll_seconds: float = 1.0,
 ) -> int:
     """Run non-overlapping batches on a recurring schedule.
 
     The first batch starts immediately. A batch that finishes before the next
     interval leaves the scheduler waiting for the next tick. If it runs past
     the tick, the next batch starts immediately after the current one, so work
-    is chained without overlap or dropped schedules. ``max_runs=0`` means run
-    until interrupted or until ``stop_event`` is set.
+    is chained without overlap or dropped schedules. ``wake_cb`` can start a
+    batch early when new work appears. ``max_runs=0`` means run until
+    interrupted or until ``stop_event`` is set.
     """
 
     interval_sec = float(interval_minutes) * 60.0
@@ -103,6 +106,8 @@ def run_chained_schedule(
         raise ValueError("Khoảng lịch phải lớn hơn 0 phút")
     if max_runs < 0:
         raise ValueError("Số lượt lịch không được âm")
+    if not math.isfinite(float(poll_seconds)) or float(poll_seconds) <= 0.0:
+        raise ValueError("Khoảng thăm dò phải lớn hơn 0 giây")
     cancel = stop_event or threading.Event()
     next_due = time.monotonic()
     run_count = 0
@@ -112,8 +117,17 @@ def run_chained_schedule(
         if remaining > 0:
             if status_cb is not None:
                 status_cb(f"Lượt kế tiếp sau {format_countdown(remaining)}")
-            if cancel.wait(timeout=remaining):
-                break
+            while remaining > 0:
+                if wake_cb is not None:
+                    try:
+                        if wake_cb():
+                            break
+                    except OSError:
+                        pass
+                wait_for = min(float(poll_seconds), remaining)
+                if cancel.wait(timeout=wait_for):
+                    break
+                remaining = next_due - time.monotonic()
         if cancel.is_set():
             break
         run_count += 1

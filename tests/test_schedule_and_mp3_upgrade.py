@@ -34,6 +34,28 @@ class TestScheduleAndMp3Upgrade(unittest.TestCase):
         self.assertEqual(len(starts), 2)
         self.assertLess(starts[1] - starts[0], 0.12)
 
+    def test_chained_schedule_wakes_when_new_work_appears(self) -> None:
+        starts: list[float] = []
+        new_work = [False]
+
+        def run_once(run_no: int) -> int:
+            starts.append(time.monotonic())
+            if run_no == 1:
+                new_work[0] = True
+            return 0
+
+        started = time.monotonic()
+        code = smart_schedule.run_chained_schedule(
+            run_once,
+            interval_minutes=0.5,
+            max_runs=2,
+            wake_cb=lambda: new_work[0],
+            poll_seconds=0.01,
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(len(starts), 2)
+        self.assertLess(time.monotonic() - started, 1.0)
+
     def test_collect_and_dry_run_are_recursive_and_deterministic(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_mp3_upgrade_") as td:
             root = Path(td)
