@@ -87,6 +87,20 @@ def compute_auto_plan(
         and 0 < int(stats.get("hf_cutoff_hz", 0) or 0) <= 20000
     )
 
+    noise_score = float(stats.get("noise_hi_db", -60.0) or -60.0)
+    crest_db = float(stats.get("crest_db", 10.0) or 10.0)
+    processing_level = "balanced"
+    if is_studio_clean or is_classical or is_speech:
+        processing_level = "light"
+    elif (
+        is_fake_lossless
+        or use_apollo
+        or clipped > 0
+        or noise_score > -38.0
+        or crest_db > 24.0
+    ):
+        processing_level = "strong"
+
     tags: list[str] = []
     if is_studio_clean:
         tags.append("StudioClean")
@@ -111,6 +125,7 @@ def compute_auto_plan(
         "is_live": is_live,
         "genre_hint": genre_hint,
         "genre_eq_filters": genre_eq_filters,
+        "processing_level": processing_level,
         "summary_tag": f"Smart[{'|'.join(tags)}]",
     }
 

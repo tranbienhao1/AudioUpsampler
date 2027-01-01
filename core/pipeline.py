@@ -116,6 +116,7 @@ _AIR_EXT_BRANCH = (
 
 CLEAN_PRESETS: dict[str, str] = {
     "off": "",
+    "transparent": "",
     "auto": "",
     "master_ai": "",
     "stem_hq": "",
@@ -156,6 +157,7 @@ CLEAN_PRESETS: dict[str, str] = {
 
 CLEAN_LABEL_TO_KEY: dict[str, str] = {
     "Tắt": "off",
+    "Master trong suốt (chỉ sửa lỗi đo được)": "transparent",
     "Tự động (Thông minh)": "auto",
     "AI Master Toàn Diện (Ensemble + DeReverb + DFNet3 + NovaSR 23k)": "master_ai",
     "Tách AI Kép Ensemble (KimVocal2 + Voc_FT + DFNet3)": "stem_hq",
@@ -183,6 +185,7 @@ CLEAN_LABEL_TO_KEY: dict[str, str] = {
 
 CLEAN_DESCRIPTIONS: dict[str, str] = {
     "off": "Chỉ upsample thuần túy bằng bộ lọc độ chính xác cao, không can thiệp tín hiệu.",
+    "transparent": "Master trong suốt: chỉ sửa DC, ngược pha, ù điện, lệch kênh và clipping đo được; giữ nguyên EQ, stereo và độ động.",
     "auto": "Thông minh & Nhạc tính tự động: tự sửa lỗi, tái tạo chi tiết AP-BWE (<=15p) / NovaSR (DJ set) + tăng độ nét vi chi tiết, độ ấm analog & không gian phòng thu.",
     "master_ai": "Chế độ AI mạnh nhất: Tách kép (Kim2+VocFT) -> Khử vang & DFNet3 48k cho Vocal -> MonoBass Beat -> Tái tạo 23kHz bằng NovaSR.",
     "stem_hq": "Tách Vocal/Beat bằng 2 mô hình AI song song (Kim_Vocal_2 + Voc_FT), khử vang nhẹ + lọc DeepFilterNet3 48kHz trên Vocal, giữ nguyên Beat sạch.",
@@ -718,6 +721,61 @@ def build_auto_filters(
             notes.append("denoise(extreme)")
 
     return pre, ", ".join(notes)
+
+
+def build_transparent_filters(stats: dict[str, Any], channels: int = 2) -> tuple[list[str], str, bool]:
+    """Build minimal corrective filters while preserving the source tonal balance.
+
+    Transparent mode only repairs measurable faults such as inverted phase,
+    mains hum, a dead stereo channel, DC offset, and hard clipping. It never
+    applies broad EQ, denoising, stereo widening, or loudness makeup.
+    """
+
+    filters: list[str] = []
+    notes: list[str] = []
+    needs_limiter = False
+    if abs(float(stats.get("dc_offset", 0.0) or 0.0)) > 0.001:
+        filters.append("highpass=f=10:poles=1")
+        notes.append("DC")
+    if channels == 2 and stats.get("phase_inverted"):
+        filters.append("aeval='val(0)|-val(1)'")
+        notes.append("Phase")
+    if stats.get("hum_50"):
+        filters.append("bandreject=f=50:width_type=q:w=25")
+        notes.append("Hum50")
+    if stats.get("hum_60"):
+        filters.append("bandreject=f=60:width_type=q:w=25")
+        notes.append("Hum60")
+
+    rms_l = stats.get("rms_left_db")
+    rms_r = stats.get("rms_right_db")
+    lr_diff = float(stats.get("lr_diff_db", 0.0) or 0.0)
+    if channels == 2 and rms_l is not None and rms_r is not None:
+        if rms_l > -45.0 and rms_r < -65.0 and (rms_l - rms_r) >= 25.0:
+            filters.append("pan=stereo|c0=c0|c1=c0")
+            notes.append("RescueL")
+        elif rms_r > -45.0 and rms_l < -65.0 and (rms_r - rms_l) >= 25.0:
+            filters.append("pan=stereo|c0=c1|c1=c1")
+            notes.append("RescueR")
+        elif rms_l > -70.0 and rms_r > -70.0 and 2.0 <= abs(lr_diff) <= 10.0:
+            atten = 10.0 ** (-min(6.0, abs(lr_diff)) / 20.0)
+            if lr_diff > 0:
+                filters.append(f"pan=stereo|c0={atten:.4f}*c0|c1=c1")
+            else:
+                filters.append(f"pan=stereo|c0=c0|c1={atten:.4f}*c1")
+            notes.append("Balance")
+
+    if float(stats.get("flat_factor", 0.0) or 0.0) > 0.0 or float(stats.get("true_peak_db", -99.0)) >= 1.0:
+        filters.insert(0, "adeclip")
+        notes.append("DeClip")
+    if (
+        float(stats.get("true_peak_db", -99.0)) >= -0.2
+        or float(stats.get("peak_db", -99.0)) >= -0.3
+        or float(stats.get("flat_factor", 0.0) or 0.0) > 0.0
+    ):
+        needs_limiter = True
+        notes.append("TruePeakGuard")
+    return filters, f"Transparent({'+'.join(notes) if notes else 'clean'})", needs_limiter
 
 
 def _measure_loudnorm_pass1(source: Path, ffmpeg: str, target_lufs: float = -14.0) -> dict[str, str] | None:
@@ -1427,11 +1485,12 @@ def upsample_to_flac(
         auto_musical_stream = False
         demucs_musical = False
         studio_clean_bypass = False
+        auto_processing_level = "balanced"
         musical_cfg: dict[str, Any] | None = None
         vocal_ir_path: Path | None = None
         room_ir_path: Path | None = None
 
-        if clean in {"auto", "normalize", "restore_pro", "musical_4stem"} or normalize:
+        if clean in {"auto", "transparent", "normalize", "restore_pro", "musical_4stem"} or normalize:
             if clean == "auto":
                 tag_fut = None
                 tag_ex: ThreadPoolExecutor | None = None
@@ -1478,7 +1537,14 @@ def upsample_to_flac(
             and 0 < src_bitrate <= _low_br_limits[src_codec]
         )
 
-        if clean == "master_ai":
+        if clean == "transparent":
+            if stats is None:
+                stats = analyze_signal(source, duration=duration_sec, channels=channels)
+            transparent_pre, transparent_note, transparent_limiter = build_transparent_filters(stats, channels)
+            filters.extend(transparent_pre)
+            need_limiter = transparent_limiter
+            notes_list.append(transparent_note)
+        elif clean == "master_ai":
             import ai_apollo
             import ai_df3
             import ai_sr
@@ -2135,6 +2201,8 @@ def upsample_to_flac(
 
             auto_plan = auto_router.compute_auto_plan(info, stats, eff_route_dur, channels)
             notes_list.append(auto_plan["summary_tag"])
+            auto_processing_level = str(auto_plan.get("processing_level", "balanced"))
+            notes_list.append(f"AutoLevel({auto_processing_level})")
 
             if auto_plan["is_studio_clean"]:
                 musical_cfg = {"enabled": False}
@@ -2196,16 +2264,24 @@ def upsample_to_flac(
                     work_source = drv_pre
                     notes_list.append("DeRev(auto-live)")
 
-                musical_cfg = ai_musical.compute_musical_profile(
-                    stats,
-                    channels=channels,
-                    duration_sec=eff_route_dur,
-                    has_stem_ai=ai_stem.is_available(),
-                    auto_plan=auto_plan,
+                if auto_processing_level == "light":
+                    musical_cfg = {"enabled": False}
+                else:
+                    musical_cfg = ai_musical.compute_musical_profile(
+                        stats,
+                        channels=channels,
+                        duration_sec=eff_route_dur,
+                        has_stem_ai=ai_stem.is_available(),
+                        auto_plan=auto_plan,
+                    )
+                want_stem_musical = bool(
+                    auto_processing_level != "light"
+                    and musical_cfg.get("enabled")
+                    and musical_cfg.get("use_stems")
                 )
-                want_stem_musical = bool(musical_cfg.get("enabled") and musical_cfg.get("use_stems"))
                 need_apbwe_auto = (
-                    not stats.get("is_noisy_speech")
+                    auto_processing_level != "light"
+                    and not stats.get("is_noisy_speech")
                     and not stats.get("is_speech_tag")
                     and not stats.get("is_classical_tag")
                     and (0 < source_rate <= 22050 or hf_cutoff)
@@ -2349,7 +2425,7 @@ def upsample_to_flac(
                         auto_neural_used = auto_neural_full
                         sr_use_fir_crossover = not auto_neural_full
                         notes_list.append("APBWE(low-rate)" if auto_neural_full else "APBWE(auto 15k+)")
-                    elif (0 < source_rate <= 22050 or (hf_cutoff and not stats.get("is_classical_tag"))) and eff_route_dur <= 21600.0 and ai_sr.is_novasr_available():
+                    elif auto_processing_level != "light" and (0 < source_rate <= 22050 or (hf_cutoff and not stats.get("is_classical_tag"))) and eff_route_dur <= 21600.0 and ai_sr.is_novasr_available():
                         if temp_ctx is None:
                             temp_ctx = tempfile.TemporaryDirectory(prefix="autonova_")
                         sr_wav_path = Path(temp_ctx.name) / "nova_48k.wav"
@@ -2365,9 +2441,9 @@ def upsample_to_flac(
                         sr_use_fir_crossover = not auto_neural_full
                         notes_list.append("NovaSR(low-rate)" if auto_neural_full else "NovaSR(auto 15k+)")
                     else:
-                        auto_use_sr = (0 < source_rate <= 22050 and eff_route_dur <= 600.0) or (
+                        auto_use_sr = auto_processing_level != "light" and ((0 < source_rate <= 22050 and eff_route_dur <= 600.0) or (
                             hf_cutoff and not stats.get("is_classical_tag") and eff_route_dur <= 600.0
-                        )
+                        ))
                         if auto_use_sr and ai_sr.is_available():
                             if temp_ctx is None:
                                 temp_ctx = tempfile.TemporaryDirectory(prefix="autonr_")
@@ -2482,7 +2558,7 @@ def upsample_to_flac(
             filters.append(CLEAN_PRESETS["master"])
             use_mono_bass = channels == 2
             notes_list.append("Studio(3Band+MonoBass)" if use_mono_bass else "Studio(3Band)")
-        elif clean not in {"off", "ai_novasr", "ai_apbwe", "ai_apollo", "ai_sr", "restore_pro", "ultra_clean", "master_ai", "stem_hq", "stem_roformer", "stem_pro", "stem_demucs", "musical_4stem", "dereverb"}:
+        elif clean not in {"off", "transparent", "ai_novasr", "ai_apbwe", "ai_apollo", "ai_sr", "restore_pro", "ultra_clean", "master_ai", "stem_hq", "stem_roformer", "stem_pro", "stem_demucs", "musical_4stem", "dereverb"}:
             filters.append(CLEAN_PRESETS[clean])
 
         if cancel_event and cancel_event.is_set():
@@ -2604,7 +2680,7 @@ def upsample_to_flac(
                 )
             )
 
-        if clean != "off" and not studio_clean_bypass:
+        if clean not in {"off", "transparent"} and not studio_clean_bypass:
             filters.append("asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.12:curve=cub")
             if duration_sec > 1.0:
                 fade_out_st = max(0.2, duration_sec - 0.08)
@@ -3537,6 +3613,18 @@ def upsample_to_flac(
                 import audio_qa
 
                 pair = qa_fut.result()
+                spectral_diff = pair.get("diff", {}).get("spectral")
+                if spectral_diff:
+                    spec_tag = (
+                        f"SpectrumΔ({float(spectral_diff.get('max_abs_db', 0.0)):.1f}dB/"
+                        f"{spectral_diff.get('severity', 'unknown')})"
+                    )
+                    if spectral_diff.get("overprocessed"):
+                        spec_tag += "+Guard"
+                    if info_out:
+                        info_out[0] = f"{info_out[0]}, {spec_tag}"
+                    else:
+                        info_out.append(spec_tag)
                 need_peak_heal = pair["after"]["clipped_samples"] > 0 or pair["after"]["true_peak_db"] > -0.8
                 phase_after = float(pair["after"].get("phase_corr", 1.0))
                 need_phase_heal = channels == 2 and phase_after < 0.15

@@ -14,6 +14,7 @@ if _CORE_DIR not in sys.path:
 
 from audio_metrics import (
     analyze_signal,
+    compare_spectral_profiles,
     compute_dr14,
     detect_effective_bit_depth,
     inspect_audio,
@@ -115,6 +116,10 @@ def audit_audio_file(
         "dr_label": dr_label,
         "hf_cutoff": hf_cutoff,
         "hf_cliff_db": round(hf_cliff_db, 2),
+        "rms_low_db": round(float(stats.get("rms_low_db", -99.0) or -99.0), 2),
+        "rms_mid_db": round(float(stats.get("rms_mid_db", -99.0) or -99.0), 2),
+        "rms_high_db": round(float(stats.get("rms_high_db", -99.0) or -99.0), 2),
+        "noise_hi_db": round(float(stats.get("noise_hi_db", -99.0) or -99.0), 2),
         "flac_ok": flac_ok,
         "flac_msg": flac_msg,
         "dnsmos": dnsmos,
@@ -153,6 +158,7 @@ def audit_upsample_pair(
 
     dns_b = (before.get("dnsmos") or {}).get("ovr")
     dns_a = (after.get("dnsmos") or {}).get("ovr")
+    spectral = compare_spectral_profiles(before, after)
 
     return {
         "before": before,
@@ -166,6 +172,7 @@ def audit_upsample_pair(
             "hf_cutoff_fixed": bool(before["hf_cutoff"] and not after["hf_cutoff"]),
             "hf_cliff_delta_db": round(after["hf_cliff_db"] - before["hf_cliff_db"], 2),
             "dnsmos_ovr_delta": round(float(dns_a) - float(dns_b), 3) if (dns_a is not None and dns_b is not None) else None,
+            "spectral": spectral,
         },
         "verdict": after["verdict"],
         "reasons": after["reasons"],
@@ -192,6 +199,13 @@ def format_qa_report(pair: dict[str, Any]) -> str:
         f"After : {Path(a['path']).name} | {a['codec']} {a['sample_rate']}Hz | LUFS={a['integrated_lufs']} | TP={a['true_peak_db']}dBTP | DR{a['dr14']} | Phase={a['phase_corr']} | Cutoff={a['hf_cutoff']}({a['hf_cliff_db']}dB) | Cover={a['has_cover']}",
         f"Diff  : {d['sample_rate']} | LUFS {d['lufs_delta']:+.2f} | DR {d['dr14_delta']:+d} | Phase {d['phase_delta']:+.3f} | HF_cutoff_fixed={d['hf_cutoff_fixed']}",
     ]
+    spectral = d.get("spectral") or {}
+    if spectral:
+        lines.append(
+            f"Spectrum: max Δ={float(spectral.get('max_abs_db', 0.0)):.2f}dB | "
+            f"level={spectral.get('severity', 'unknown')} | "
+            f"overprocessed={bool(spectral.get('overprocessed', False))}"
+        )
     if a.get("dnsmos"):
         dm = a["dnsmos"]
         lines.append(f"DNSMOS: OVR={dm['ovr']:.2f} SIG={dm['sig']:.2f} BAK={dm['bak']:.2f}")

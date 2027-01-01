@@ -102,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
         "--clean",
         choices=tuple(CLEAN_PRESETS.keys()),
         default="off",
-        help="Chế độ xử lý (off/auto/master_ai/stem_hq/stem_roformer/stem_pro/stem_demucs/musical_4stem/restore_pro/ultra_clean/dereverb/ai/deep/ai_novasr/ai_apbwe/ai_apollo/ai_sr/dj/master/music/enhance/hiss/voice/vinyl)",
+        help="Chế độ xử lý (off/transparent/auto/master_ai/stem_hq/stem_roformer/stem_pro/stem_demucs/musical_4stem/restore_pro/ultra_clean/dereverb/ai/deep/ai_novasr/ai_apbwe/ai_apollo/ai_sr/dj/master/music/enhance/hiss/voice/vinyl)",
     )
     parser.add_argument("--normalize", action="store_true", help="Chuẩn hóa âm lượng tuyến tính (mặc định -14 LUFS)")
     parser.add_argument("--target-lufs", type=float, default=-14.0, help="Mức LUFS mục tiêu khi bật --normalize (mặc định: -14.0, 0 = tự động theo thể loại)")

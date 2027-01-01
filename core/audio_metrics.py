@@ -476,6 +476,40 @@ def _stream_whole_file_ph_and_psd(ffmpeg: str, path: Path) -> tuple[Any, Any] | 
     return ph, psd_sum / float(n_w_frames)
 
 
+def compare_spectral_profiles(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Compare coarse low/mid/high spectral energy before and after processing.
+
+    The values come from the same 48 kHz analysis used by the pipeline, so the
+    result is inexpensive to compute and remains useful for short tracks. It
+    is a guard against a master that changes the tonal balance much more than
+    the selected processing level intends.
+    """
+
+    band_keys = ("rms_low_db", "rms_mid_db", "rms_high_db")
+    deltas: dict[str, float] = {}
+    for key in band_keys:
+        b_val = float(before.get(key, -99.0) or -99.0)
+        a_val = float(after.get(key, -99.0) or -99.0)
+        deltas[key] = round(a_val - b_val, 2)
+    max_abs_db = round(max((abs(value) for value in deltas.values()), default=0.0), 2)
+    low_delta = abs(deltas["rms_low_db"])
+    high_delta = abs(deltas["rms_high_db"])
+    overprocessed = bool(max_abs_db >= 8.0 or (low_delta >= 6.0 and high_delta >= 6.0))
+    if max_abs_db < 2.0:
+        severity = "light"
+    elif max_abs_db < 5.0:
+        severity = "balanced"
+    else:
+        severity = "strong"
+    return {
+        "band_deltas_db": deltas,
+        "max_abs_db": max_abs_db,
+        "severity": severity,
+        "overprocessed": overprocessed,
+        "hf_cutoff_changed": bool(before.get("hf_cutoff")) != bool(after.get("hf_cutoff")),
+    }
+
+
 
 
 def detect_effective_bit_depth(source: Path, declared_bits: int, duration: float = 0.0) -> tuple[int, str]:

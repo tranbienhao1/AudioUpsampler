@@ -5,6 +5,7 @@ Công cụ Windows xử lý, khử nhiễu đa tầng, tách AI Vocal/Beat/4-Ste
 ## Tính năng chính (v1.10.0)
 
 - **Lịch nâng cấp nối đuôi**: `--schedule` chạy lại mỗi 30 phút, `--schedule-minutes N` cho chu kỳ tùy chỉnh, lượt đầu chạy ngay, các lượt không chạy chồng và tự nối tiếp sau một lượt dài.
+- **Master trong suốt & Auto Spectrum Guard**: `--clean transparent` chỉ sửa lỗi đo được như DC, ngược pha, ù điện, lệch kênh và clipping. Chế độ `auto` tự chọn mức `light/balanced/strong` theo chất lượng nguồn và ghi chênh lệch dải trầm/trung/cao trước và sau khi xử lý khi bật `--qa`.
 
 - **Modal Serverless GPU (`core/modal_server.py`, `core/modal_client.py`, `MODAL_DEPLOY.md`, `v1.9.0`)**: Thay thế hoàn toàn Google Colab bằng Modal Serverless GPU (`L4` mặc định, tối đa `8×L4` song song cho bài `>= 8 phút`, `scaledown_window=2s` tự tắt về 0, timeout `3600s`, xác thực `X-API-Key`, máy local không nạp model AI vào RAM/CPU). Hỗ trợ 2 nút riêng **Bắt đầu Nội bộ** / **Bắt đầu Modal**, tự động dừng container khi bấm **Hủy**, và chạy song song tối đa 4 bài trong hàng đợi Modal.
 - **Tối ưu tốc độ & chi phí Lossless 100% (`v1.9.0`)**: Rút gọn image GPU (gỡ `tensorrt-cu12`, nạp thẳng model CUDA FP16 Tensor Core cache sẵn tại `/vol/models_fp16`), truyền tổng thời lượng gốc `routing_duration_sec` để DJ set dài (`> 15 phút`) định tuyến đúng sang `NovaSR` thay vì chạy chuỗi bài ngắn, đẩy 1 bản gốc `in_full` để từng worker `L4` tự seek/cắt trên NVMe cục bộ, truyền trung gian bằng `flac24` level `0` (lossless 100%), và `order_outputs=False` cập nhật tiến độ ngay khi từng đoạn xong.
@@ -57,6 +58,7 @@ upsample.bat "C:\Music\dj_set.mp3" --clean ai_novasr --format flac24
 upsample.bat "C:\Music\complex_mix.mp3" --clean stem_demucs --format flac24
 upsample.bat "C:\Music\live_reverb.mp3" --clean dereverb
 upsample.bat "C:\Music\noisy_rec.mp3" --clean restore_pro
+upsample.bat "C:\Music\master.wav" --clean transparent --format flac24 --qa
 ```
 
 ## Lịch nâng cấp tự động nối đuôi

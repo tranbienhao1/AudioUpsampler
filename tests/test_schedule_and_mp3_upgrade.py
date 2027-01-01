@@ -17,11 +17,52 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import mp3_to_flac
+import audio_metrics
+import auto_router
 import pipeline
 import smart_schedule
 
 
 class TestScheduleAndMp3Upgrade(unittest.TestCase):
+    def test_transparent_master_only_repairs_measured_faults(self) -> None:
+        clean_stats = {
+            "dc_offset": 0.0,
+            "phase_inverted": False,
+            "hum_50": False,
+            "hum_60": False,
+            "rms_left_db": -20.0,
+            "rms_right_db": -20.0,
+            "lr_diff_db": 0.0,
+            "flat_factor": 0.0,
+            "true_peak_db": -3.0,
+            "peak_db": -3.0,
+        }
+        filters, note, limiter = pipeline.build_transparent_filters(clean_stats, channels=2)
+        self.assertEqual(filters, [])
+        self.assertIn("Transparent(clean)", note)
+        self.assertFalse(limiter)
+
+        faulty = {**clean_stats, "phase_inverted": True, "hum_50": True, "true_peak_db": 0.2}
+        faulty_filters, faulty_note, faulty_limiter = pipeline.build_transparent_filters(faulty, channels=2)
+        self.assertIn("aeval='val(0)|-val(1)'", faulty_filters)
+        self.assertTrue(any(item.startswith("bandreject=f=50") for item in faulty_filters))
+        self.assertIn("TruePeakGuard", faulty_note)
+        self.assertTrue(faulty_limiter)
+
+    def test_spectral_comparison_and_auto_processing_level(self) -> None:
+        before = {"rms_low_db": -20.0, "rms_mid_db": -18.0, "rms_high_db": -26.0, "hf_cutoff": False}
+        after = {"rms_low_db": -12.0, "rms_mid_db": -18.0, "rms_high_db": -14.0, "hf_cutoff": False}
+        spectral = audio_metrics.compare_spectral_profiles(before, after)
+        self.assertTrue(spectral["overprocessed"])
+        self.assertEqual(spectral["severity"], "strong")
+
+        clean_plan = auto_router.compute_auto_plan(
+            {"codec": "flac", "bit_rate": 0, "sample_rate": 48000},
+            {"hf_cutoff": False, "hf_cliff_db": 0.0, "true_peak_db": -1.5, "noise_hi_db": -56.0, "clipped_samples": 0},
+            120.0,
+            2,
+        )
+        self.assertEqual(clean_plan["processing_level"], "light")
     def test_chained_schedule_runs_immediately_after_overdue_batch(self) -> None:
         starts: list[float] = []
 
