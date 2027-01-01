@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 _ROOT_DIR = Path(__file__).resolve().parent
 _CORE_DIR = str(_ROOT_DIR / "core")
@@ -247,6 +248,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="Số lượt tự động, 0 = chạy liên tục đến khi Ctrl+C",
     )
+    parser.add_argument(
+        "--schedule-settle-seconds",
+        type=float,
+        default=3.0,
+        help="Số giây file mới phải giữ nguyên kích thước trước khi nối hàng đợi, mặc định 3",
+    )
     parser.add_argument("--_schedule-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gui", action="store_true", help="Mở giao diện đồ họa")
     args = parser.parse_args(argv)
@@ -258,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--schedule-runs không được âm")
     if args.schedule_runs and args.schedule_minutes <= 0:
         parser.error("--schedule-runs cần đi cùng --schedule-minutes lớn hơn 0")
+    if args.schedule_settle_seconds < 0:
+        parser.error("--schedule-settle-seconds không được âm")
 
     if args.preset or args.recipe:
         raw_argv = list(argv) if argv is not None else sys.argv[1:]
@@ -380,26 +389,64 @@ def main(argv: list[str] | None = None) -> int:
             if candidate.is_dir() or (candidate.is_file() and candidate.suffix.lower() in SUPPORTED_EXTENSIONS):
                 watch_paths.append(candidate)
 
-        def _scan_local_inputs() -> set[str]:
+        def _scan_local_inputs() -> dict[str, tuple[int, int]]:
             if not watch_paths:
-                return set()
+                return {}
             try:
-                return {
-                    str(path.resolve()).casefold()
-                    for path, _root in collect_audio_entries(watch_paths)
-                }
+                found: dict[str, tuple[int, int]] = {}
+                for path, _root in collect_audio_entries(watch_paths):
+                    try:
+                        stat = path.stat()
+                    except OSError:
+                        continue
+                    found[str(path.resolve()).casefold()] = (int(stat.st_size), int(stat.st_mtime_ns))
+                return found
             except (FileNotFoundError, ValueError, OSError):
-                return set()
+                return {}
 
         known_local_inputs = _scan_local_inputs()
+        settling_local_inputs: dict[str, tuple[tuple[int, int], float]] = {}
+
+        def _wait_for_initial_inputs() -> None:
+            settle_seconds = float(args.schedule_settle_seconds)
+            if not watch_paths or settle_seconds <= 0.0:
+                return
+            previous = _scan_local_inputs()
+            stable_since = time.monotonic()
+            while True:
+                time.sleep(min(0.5, settle_seconds))
+                current = _scan_local_inputs()
+                now = time.monotonic()
+                if current != previous:
+                    previous = current
+                    stable_since = now
+                if now - stable_since >= settle_seconds:
+                    return
 
         def _has_new_local_input() -> bool:
             current = _scan_local_inputs()
-            return any(item not in known_local_inputs for item in current)
+            now = time.monotonic()
+            for item, signature in current.items():
+                if item in known_local_inputs:
+                    settling_local_inputs.pop(item, None)
+                    continue
+                previous = settling_local_inputs.get(item)
+                if previous is None or previous[0] != signature:
+                    settling_local_inputs[item] = (signature, now)
+                    continue
+                if now - previous[1] >= float(args.schedule_settle_seconds):
+                    return True
+            for item in tuple(settling_local_inputs):
+                if item not in current:
+                    settling_local_inputs.pop(item, None)
+            return False
 
         def _run_scheduled_batch(run_no: int) -> int:
             nonlocal known_local_inputs
+            if run_no == 1:
+                _wait_for_initial_inputs()
             known_local_inputs = _scan_local_inputs()
+            settling_local_inputs.clear()
             print(f"Lịch nâng cấp: bắt đầu lượt #{run_no}...")
             try:
                 return int(main(filtered_argv) or 0)
