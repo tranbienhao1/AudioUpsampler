@@ -13,9 +13,11 @@ from typing import Any
 
 try:
     import numpy as np
+except ImportError:  # pragma: no cover - optional dependency
+    np = None  # type: ignore[assignment]
+try:
     import onnxruntime as ort
 except ImportError:  # pragma: no cover - optional runtime
-    np = None  # type: ignore[assignment]
     ort = None  # type: ignore[assignment]
 
 WHISPER_DIR = Path(__file__).resolve().parent.parent / "models" / "whisper"

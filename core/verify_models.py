@@ -11,7 +11,18 @@ if _CORE_DIR not in sys.path:
     sys.path.insert(0, _CORE_DIR)
 
 import numpy as np
-import onnxruntime as ort
+try:
+    import onnxruntime as ort
+except ImportError:  # pragma: no cover - optional runtime in lightweight environments
+    class _MissingOrt:
+        class SessionOptions:
+            pass
+
+        @staticmethod
+        def get_available_providers() -> list[str]:
+            return []
+
+    ort = _MissingOrt()  # type: ignore[assignment]
 
 from ai_ort import create_ort_session, describe_accel
 
