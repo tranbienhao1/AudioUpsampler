@@ -374,6 +374,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if args.uninstall_schedule:
                 print(smart_schedule.uninstall_windows_task(args.schedule_task_name))
+                launcher = smart_schedule.windows_task_launcher_path(args.schedule_task_name)
+                try:
+                    launcher.unlink()
+                    print(f"Đã xóa launcher: {launcher}")
+                except FileNotFoundError:
+                    pass
                 return 0
             if not args.inputs:
                 parser.error("--install-schedule cần ít nhất một tệp hoặc thư mục")
