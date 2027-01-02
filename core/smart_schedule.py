@@ -44,14 +44,29 @@ def build_windows_task_command(
     normalize: bool = False,
     target_lufs: float = -14.0,
     run_qa: bool = True,
+    schedule_minutes: int = 30,
 ) -> str:
-    """Build one-shot command text for a Windows Task Scheduler entry."""
+    """Build a persistent scheduled command with non-overlapping chaining."""
 
+    minutes = int(schedule_minutes)
+    if minutes < 1:
+        raise ValueError("Chu kỳ lịch phải lớn hơn 0 phút")
     command: list[str] = [str(python_exe), str(Path(script_path).expanduser().resolve())]
     command.extend(str(Path(item).expanduser().resolve()) for item in inputs)
     if output_dir is not None:
         command.extend(["--output-dir", str(Path(output_dir).expanduser().resolve())])
-    command.extend(["--clean", clean, "--format", output_format, "--resume", "--no-package-rar"])
+    command.extend(
+        [
+            "--clean",
+            clean,
+            "--format",
+            output_format,
+            "--resume",
+            "--no-package-rar",
+            "--schedule-minutes",
+            str(minutes),
+        ]
+    )
     if sample_rate is not None:
         command.extend(["--rate", str(int(sample_rate))])
     if normalize:

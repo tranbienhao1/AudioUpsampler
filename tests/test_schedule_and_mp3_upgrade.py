@@ -82,8 +82,8 @@ class TestScheduleAndMp3Upgrade(unittest.TestCase):
         self.assertIn("upsample.py", command)
         self.assertIn("--resume", command)
         self.assertIn("--no-package-rar", command)
+        self.assertIn("--schedule-minutes", command)
         self.assertIn("--qa", command)
-        self.assertNotIn("--schedule", command)
 
     def test_windows_task_launcher_persists_long_command(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test_task_launcher_") as td:

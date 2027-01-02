@@ -85,9 +85,10 @@ python mp3_to_flac.py "C:\Music\Incoming" -o "C:\Music\FLAC" --recursive --sched
 
 ### Đăng ký lịch chạy sau khi khởi động Windows
 
-Có thể tạo một Windows Task Scheduler chạy một lượt xử lý mỗi 30 phút. Task dùng
-`--resume`, tắt đóng gói RAR và tự kết thúc sau mỗi lượt để không tạo tiến trình
-chạy chồng.
+Có thể tạo một Windows Task Scheduler chạy lịch 30 phút. Task dùng `--resume`,
+tắt đóng gói RAR và giữ logic nối đuôi của tool. Nếu một lượt kéo dài quá 30
+phút, lượt tiếp theo bắt đầu ngay sau khi lượt hiện tại hoàn tất. Windows cũng
+bỏ qua trigger trùng khi tiến trình lịch đang chạy.
 
 ```bat
 upsample.bat "C:\Music\Incoming" -o "C:\Music\Upgraded" --clean auto --format flac24 --install-schedule
