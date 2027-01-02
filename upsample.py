@@ -254,6 +254,21 @@ def main(argv: list[str] | None = None) -> int:
         default=3.0,
         help="Số giây file mới phải giữ nguyên kích thước trước khi nối hàng đợi, mặc định 3",
     )
+    parser.add_argument(
+        "--install-schedule",
+        action="store_true",
+        help="Đăng ký Windows Task Scheduler chạy một lượt mỗi 30 phút",
+    )
+    parser.add_argument(
+        "--uninstall-schedule",
+        action="store_true",
+        help="Xóa Windows Task Scheduler đã đăng ký",
+    )
+    parser.add_argument(
+        "--schedule-task-name",
+        default="AudioUpsampler-30min",
+        help="Tên Windows Task Scheduler (mặc định: AudioUpsampler-30min)",
+    )
     parser.add_argument("--_schedule-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--gui", action="store_true", help="Mở giao diện đồ họa")
     args = parser.parse_args(argv)
@@ -349,6 +364,49 @@ def main(argv: list[str] | None = None) -> int:
             args.analog_warmth = str(cfg_src["analog_warmth"])
         if "name_template" in cfg_src and not _has_flag("--name-template"):
             args.name_template = str(cfg_src["name_template"])
+
+    if args.install_schedule or args.uninstall_schedule:
+        import smart_schedule
+        import yt_download as _schedule_yt
+
+        if args.install_schedule and args.uninstall_schedule:
+            parser.error("Chỉ chọn một trong --install-schedule hoặc --uninstall-schedule")
+        try:
+            if args.uninstall_schedule:
+                print(smart_schedule.uninstall_windows_task(args.schedule_task_name))
+                return 0
+            if not args.inputs:
+                parser.error("--install-schedule cần ít nhất một tệp hoặc thư mục")
+            if any(_schedule_yt.is_youtube_url(item) for item in args.inputs):
+                parser.error("--install-schedule chỉ nhận tệp hoặc thư mục cục bộ")
+            command = smart_schedule.build_windows_task_command(
+                python_exe=sys.executable,
+                script_path=_ROOT_DIR / "upsample.py",
+                inputs=[Path(item) for item in args.inputs],
+                output_dir=args.output_dir,
+                clean=args.clean,
+                output_format=args.output_format,
+                sample_rate=args.rate if args.rate > 0 else 48000,
+                normalize=args.normalize,
+                target_lufs=args.target_lufs,
+                run_qa=True,
+            )
+            task_command = command
+            if len(task_command) > 240:
+                launcher = smart_schedule.windows_task_launcher_path(args.schedule_task_name)
+                smart_schedule.write_windows_task_launcher(launcher, task_command)
+                task_command = f'cmd.exe /d /c "{launcher}"'
+                print(f"Launcher: {launcher}")
+            print(smart_schedule.install_windows_task(
+                task_name=args.schedule_task_name,
+                command=task_command,
+                interval_minutes=30,
+            ))
+            print(f"Task: {args.schedule_task_name}")
+            print(f"Lệnh: {task_command}")
+            return 0
+        except (OSError, RuntimeError, ValueError) as exc:
+            parser.exit(1, f"Lỗi lịch Windows: {exc}\n")
 
     if args.schedule_minutes > 0 and not args._schedule_child:
         if not args.inputs and not args.youtube and not args.youtube_file and not args.split_cue:

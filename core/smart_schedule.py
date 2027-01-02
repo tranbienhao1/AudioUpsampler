@@ -4,12 +4,140 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import math
+import os
+from pathlib import Path
 import re
+import subprocess
 import threading
 import time
 from typing import Callable
 
 _HHMM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
+
+
+def windows_task_launcher_path(task_name: str) -> Path:
+    """Return a persistent per-user launcher path for long task commands."""
+
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", (task_name or "").strip()) or "AudioUpsampler-30min"
+    local_app_data = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    return local_app_data / "AudioUpsampler" / "tasks" / f"{name}.cmd"
+
+
+def write_windows_task_launcher(path: Path | str, command: str) -> Path:
+    """Write a persistent batch launcher used when schtasks /TR is too long."""
+
+    launcher = Path(path).expanduser()
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(f"@echo off\r\n{command}\r\n", encoding="utf-8", newline="")
+    return launcher
+
+
+def build_windows_task_command(
+    *,
+    python_exe: Path | str,
+    script_path: Path | str,
+    inputs: list[Path | str],
+    output_dir: Path | str | None = None,
+    clean: str = "auto",
+    output_format: str = "flac24",
+    sample_rate: int = 48000,
+    normalize: bool = False,
+    target_lufs: float = -14.0,
+    run_qa: bool = True,
+) -> str:
+    """Build one-shot command text for a Windows Task Scheduler entry."""
+
+    command: list[str] = [str(python_exe), str(Path(script_path).expanduser().resolve())]
+    command.extend(str(Path(item).expanduser().resolve()) for item in inputs)
+    if output_dir is not None:
+        command.extend(["--output-dir", str(Path(output_dir).expanduser().resolve())])
+    command.extend(["--clean", clean, "--format", output_format, "--resume", "--no-package-rar"])
+    if sample_rate is not None:
+        command.extend(["--rate", str(int(sample_rate))])
+    if normalize:
+        command.append("--normalize")
+        command.extend(["--target-lufs", str(float(target_lufs))])
+    if run_qa:
+        command.append("--qa")
+    return subprocess.list2cmdline(command)
+
+
+def install_windows_task(
+    *,
+    task_name: str,
+    command: str,
+    interval_minutes: int = 30,
+) -> str:
+    """Create or replace a recurring Windows Task Scheduler task."""
+
+    if os.name != "nt":
+        raise RuntimeError("Windows Task Scheduler chỉ dùng được trên Windows")
+    name = (task_name or "").strip()
+    if not name:
+        raise ValueError("Tên task không được để trống")
+    minutes = int(interval_minutes)
+    if minutes < 1 or minutes > 525600:
+        raise ValueError("Chu kỳ task phải từ 1 đến 525600 phút")
+    result = subprocess.run(
+        [
+            "schtasks",
+            "/Create",
+            "/TN",
+            name,
+            "/TR",
+            command,
+            "/SC",
+            "MINUTE",
+            "/MO",
+            str(minutes),
+            "/F",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Không tạo được Windows Task")
+    return result.stdout.strip() or f"Đã đăng ký task {name}"
+
+
+def uninstall_windows_task(task_name: str) -> str:
+    """Delete a Windows Task Scheduler task."""
+
+    if os.name != "nt":
+        raise RuntimeError("Windows Task Scheduler chỉ dùng được trên Windows")
+    name = (task_name or "").strip()
+    if not name:
+        raise ValueError("Tên task không được để trống")
+    result = subprocess.run(
+        ["schtasks", "/Delete", "/TN", name, "/F"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Không xóa được Windows Task")
+    return result.stdout.strip() or f"Đã xóa task {name}"
+
+
+def query_windows_task(task_name: str) -> str:
+    """Return the current Task Scheduler task details."""
+
+    if os.name != "nt":
+        raise RuntimeError("Windows Task Scheduler chỉ dùng được trên Windows")
+    name = (task_name or "").strip()
+    result = subprocess.run(
+        ["schtasks", "/Query", "/TN", name, "/FO", "LIST", "/V"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Không đọc được Windows Task")
+    return result.stdout.strip()
 
 
 def compute_delay_seconds(

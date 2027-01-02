@@ -82,3 +82,25 @@ Trình chuyển đổi MP3→FLAC độc lập cũng hỗ trợ lịch và xử 
 ```bat
 python mp3_to_flac.py "C:\Music\Incoming" -o "C:\Music\FLAC" --recursive --schedule-minutes 30
 ```
+
+### Đăng ký lịch chạy sau khi khởi động Windows
+
+Có thể tạo một Windows Task Scheduler chạy một lượt xử lý mỗi 30 phút. Task dùng
+`--resume`, tắt đóng gói RAR và tự kết thúc sau mỗi lượt để không tạo tiến trình
+chạy chồng.
+
+```bat
+upsample.bat "C:\Music\Incoming" -o "C:\Music\Upgraded" --clean auto --format flac24 --install-schedule
+```
+
+Task mặc định có tên `AudioUpsampler-30min`. Xem trạng thái bằng lệnh sau.
+
+```bat
+schtasks /Query /TN AudioUpsampler-30min /FO LIST
+```
+
+Xóa lịch khi không cần dùng nữa.
+
+```bat
+upsample.bat --uninstall-schedule --schedule-task-name AudioUpsampler-30min
+```

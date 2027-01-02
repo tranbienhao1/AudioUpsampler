@@ -65,6 +65,47 @@ class TestScheduleAndMp3Upgrade(unittest.TestCase):
             2,
         )
         self.assertEqual(clean_plan["processing_level"], "light")
+
+    def test_windows_task_command_is_one_shot_and_resumable(self) -> None:
+        command = smart_schedule.build_windows_task_command(
+            python_exe=Path(r"C:\Python\python.exe"),
+            script_path=ROOT / "upsample.py",
+            inputs=[Path(r"C:\Music\Incoming")],
+            output_dir=Path(r"C:\Music\Upgraded"),
+            clean="auto",
+            output_format="flac24",
+            sample_rate=48000,
+            normalize=True,
+            target_lufs=-14.0,
+            run_qa=True,
+        )
+        self.assertIn("upsample.py", command)
+        self.assertIn("--resume", command)
+        self.assertIn("--no-package-rar", command)
+        self.assertIn("--qa", command)
+        self.assertNotIn("--schedule", command)
+
+    def test_windows_task_launcher_persists_long_command(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_task_launcher_") as td:
+            launcher = smart_schedule.write_windows_task_launcher(Path(td) / "task.cmd", "python upsample.py --qa")
+            self.assertTrue(launcher.is_file())
+            self.assertIn("python upsample.py --qa", launcher.read_text(encoding="utf-8"))
+
+    def test_windows_task_install_and_remove_call_schtasks(self) -> None:
+        completed = subprocess.CompletedProcess([], 0, stdout="SUCCESS", stderr="")
+        with patch.object(smart_schedule.os, "name", "nt"), patch.object(
+            smart_schedule.subprocess, "run", return_value=completed
+        ) as run_mock:
+            result = smart_schedule.install_windows_task(
+                task_name="AudioUpsampler-30min",
+                command="python upsample.py --resume",
+                interval_minutes=30,
+            )
+            self.assertEqual(result, "SUCCESS")
+            self.assertEqual(run_mock.call_args.args[0][:4], ["schtasks", "/Create", "/TN", "AudioUpsampler-30min"])
+            smart_schedule.uninstall_windows_task("AudioUpsampler-30min")
+            self.assertEqual(run_mock.call_args.args[0][:4], ["schtasks", "/Delete", "/TN", "AudioUpsampler-30min"])
+
     def test_chained_schedule_runs_immediately_after_overdue_batch(self) -> None:
         starts: list[float] = []
 
